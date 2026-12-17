@@ -5,101 +5,187 @@ Antarmuka Web Streamlit untuk Scraper & Analisis Publikasi Dosen (Google Scholar
 Desain modern, minimalis, palet warna hijau emerald, tanpa sidebar, dan tanpa emotikon.
 """
 
-import html
 import io
 import os
 import re
 import zipfile
 from datetime import datetime
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from scraper_engine import (
-    ScrapingJob,
-    extract_author_id,
-    OUTPUT_DIR,
-    open_output_folder,
-    PUBLICATION_CATEGORIES,
-    classify_publication_category,
-    standardize_author_name,
-    clean_doi
-)
-
 from article_downloader import (
     ARTIKEL_DIR,
     DEFAULT_SCIHUB_MIRRORS,
-    extract_dois_from_text,
-    extract_dois_from_file,
     ArticleDownloaderJob,
-    sanitize_filename
+    extract_dois_from_file,
+    extract_dois_from_text,
+    sanitize_filename,
+)
+from batch_templates import (
+    build_artikel_template,
+    build_publikasi_template,
+    parse_artikel_template,
+    parse_publikasi_template,
+)
+from scraper_engine import (
+    OUTPUT_DIR,
+    PUBLICATION_CATEGORIES,
+    ScrapingJob,
+    apply_hyperlinks_to_sheet,
+    classify_publication_category,
+    clean_doi,
+    extract_author_id,
+    get_active_scimago_name,
+    open_output_folder,
+    order_publication_columns,
+    standardize_author_name,
 )
 
 # ==============================================================================
-# 1. KONFIGURASI HALAMAN & GAYA VISUAL (CSS)
+# 1. KONFIGURASI HALAMAN, KONSTANTA & GAYA VISUAL (CSS)
 # ==============================================================================
 
 st.set_page_config(
     page_title="Scraper & Pengunduh Artikel Ilmiah",
     page_icon=None,
     layout="wide",
-    initial_sidebar_state="collapsed"
+    initial_sidebar_state="collapsed",
 )
+
+TABLE_COLUMN_CONFIG = {
+    "Link Artikel": st.column_config.LinkColumn(
+        "Link Artikel",
+        help="Klik untuk membuka artikel di Google Scholar",
+        display_text="Buka Artikel",
+    ),
+    "DOI": st.column_config.LinkColumn(
+        "DOI",
+        help="Klik untuk membuka tautan DOI",
+        display_text="Buka DOI",
+    ),
+}
+
+CATEGORY_COLORS: Dict[str, str] = {
+    "Jurnal Nasional": "#10B981",
+    "Jurnal Nasional Terakreditasi (Sinta)": "#047857",
+    "Jurnal Internasional": "#38BDF8",
+    "Jurnal Internasional Bereputasi (Scopus)": "#1D4ED8",
+    "Seminar Nasional": "#F59E0B",
+    "Seminar Internasional": "#D97706",
+    "Buku": "#8B5CF6",
+    "Paten": "#EC4899",
+}
+
+_RE_SITASI_COL = re.compile(r"^Sitasi\s+(\d{4})$")
+_RE_SHEET_INVALID = re.compile(r"[:\\/?*\[\]]")
 
 
 def apply_custom_styles() -> None:
     """Menerapkan gaya visual kustom minimalis bertema hijau emerald tanpa sidebar."""
-    st.markdown("""
+    st.markdown(
+        """
     <style>
-        /* Hilangkan Sidebar Bawaan Streamlit */
-        [data-testid="stSidebar"], [data-testid="stSidebarNav"], [data-testid="collapsedControl"] {
+        /* Hilangkan Sidebar & Chrome Bawaan Streamlit */
+        [data-testid="stSidebar"], [data-testid="stSidebarNav"], [data-testid="collapsedControl"],
+        #MainMenu, header, footer, .stDeployButton, [data-testid="stToolbar"],
+        [data-testid="stDecoration"], [data-testid="stHeader"] {
             display: none !important;
             visibility: hidden !important;
-        }
-
-        /* Hilangkan Toolbar, Header, Menu, dan Deploy Button */
-        #MainMenu, header, footer, .stDeployButton, [data-testid="stToolbar"], [data-testid="stDecoration"], [data-testid="stHeader"] {
-            visibility: hidden !important;
-            display: none !important;
         }
 
         .block-container {
             padding-top: 1.5rem !important;
             padding-bottom: 2rem !important;
-            max-width: 1200px !important;
+            max-width: 1180px !important;
             margin: 0 auto !important;
         }
 
-        /* Tipografi & Header */
+        /* Header Aplikasi */
         .header-box {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-end;
+            flex-wrap: wrap;
+            gap: 0.75rem;
             margin-bottom: 1.25rem;
-            padding-bottom: 0.75rem;
+            padding-bottom: 0.9rem;
             border-bottom: 1px solid #E2E8F0;
         }
         .main-title {
-            font-size: 1.75rem;
+            font-size: 1.7rem;
             font-weight: 700;
             color: #065F46;
-            letter-spacing: -0.02em;
-            margin-bottom: 0.25rem;
+            letter-spacing: -0.025em;
+            margin-bottom: 0.2rem;
+            line-height: 1.2;
         }
         .subtitle {
-            font-size: 0.92rem;
+            font-size: 0.9rem;
             color: #64748B;
-            margin-bottom: 0;
-            line-height: 1.4;
+            margin: 0;
+            line-height: 1.45;
+        }
+        .db-badge {
+            display: inline-block;
+            background-color: #ECFDF5;
+            color: #047857;
+            border: 1px solid #A7F3D0;
+            border-radius: 999px;
+            padding: 0.25rem 0.75rem;
+            font-size: 0.78rem;
+            font-weight: 600;
+            white-space: nowrap;
         }
 
-        /* Tombol Primer (Hijau) & Sekunder (Netral/Abu-abu) */
+        /* Label Bagian Form */
+        .field-label {
+            font-size: 0.9rem;
+            font-weight: 600;
+            color: #1E293B;
+            margin-bottom: 0.35rem;
+            display: inline-block;
+        }
+
+        /* Kartu Metrik (KPI) */
+        [data-testid="stMetric"] {
+            background-color: #F8FAFC;
+            border: 1px solid #E2E8F0;
+            border-radius: 10px;
+            padding: 0.85rem 1rem;
+            transition: border-color 0.2s ease, box-shadow 0.2s ease;
+        }
+        [data-testid="stMetric"]:hover {
+            border-color: #A7F3D0;
+            box-shadow: 0 2px 8px rgba(5, 150, 105, 0.06);
+        }
+        [data-testid="stMetricLabel"] {
+            font-size: 0.8rem !important;
+            color: #64748B !important;
+            font-weight: 500 !important;
+        }
+        [data-testid="stMetricValue"] {
+            font-size: 1.45rem !important;
+            font-weight: 700 !important;
+            color: #065F46 !important;
+        }
+
+        /* Kartu Kontainer Border */
+        [data-testid="stVerticalBlockBorderWrapper"] {
+            border-color: #E2E8F0 !important;
+            border-radius: 10px !important;
+        }
+
+        /* Tombol Primer (Hijau) & Sekunder (Netral) */
         button[kind="primary"] {
             background-color: #059669 !important;
             border-color: #059669 !important;
             color: #FFFFFF !important;
             font-weight: 600 !important;
-            border-radius: 6px !important;
-            transition: all 0.2s ease;
+            border-radius: 8px !important;
+            transition: all 0.18s ease;
         }
         button[kind="primary"]:hover {
             background-color: #047857 !important;
@@ -111,15 +197,15 @@ def apply_custom_styles() -> None:
         button[kind="secondary"] {
             background-color: #F8FAFC !important;
             border: 1px solid #CBD5E1 !important;
-            color: #475569 !important;
+            color: #334155 !important;
             font-weight: 600 !important;
-            border-radius: 6px !important;
-            transition: all 0.2s ease;
+            border-radius: 8px !important;
+            transition: all 0.18s ease;
         }
         button[kind="secondary"]:hover {
             background-color: #F1F5F9 !important;
             border-color: #94A3B8 !important;
-            color: #1E293B !important;
+            color: #0F172A !important;
         }
 
         /* Progress Bar Hijau */
@@ -128,10 +214,15 @@ def apply_custom_styles() -> None:
         }
 
         /* Tab Navigasi Hijau */
+        div[data-baseweb="tab-list"] {
+            gap: 0.5rem;
+            border-bottom: 1px solid #E2E8F0;
+        }
         button[data-baseweb="tab"] {
-            font-size: 0.95rem !important;
+            font-size: 0.94rem !important;
             font-weight: 500 !important;
             color: #64748B !important;
+            padding: 0.5rem 0.9rem !important;
         }
         button[data-baseweb="tab"][aria-selected="true"] {
             color: #059669 !important;
@@ -139,10 +230,23 @@ def apply_custom_styles() -> None:
             font-weight: 600 !important;
         }
 
+        /* Konsol Log Monospace */
+        textarea[disabled] {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+            font-size: 0.8rem !important;
+            line-height: 1.45 !important;
+            background-color: #0F172A !important;
+            color: #E2E8F0 !important;
+            -webkit-text-fill-color: #E2E8F0 !important;
+            border-radius: 8px !important;
+            border: 1px solid #1E293B !important;
+        }
+
         /* Notifikasi Verifikasi CAPTCHA */
         .captcha-box {
-            background-color: #FEF3C7;
+            background-color: #FFFBEB;
             border: 1px solid #F59E0B;
+            border-left: 4px solid #D97706;
             border-radius: 8px;
             padding: 14px 18px;
             margin-bottom: 16px;
@@ -155,18 +259,18 @@ def apply_custom_styles() -> None:
         }
         .captcha-desc {
             color: #B45309;
-            font-size: 0.86rem;
+            font-size: 0.85rem;
             margin: 0;
-            line-height: 1.4;
+            line-height: 1.45;
         }
 
         /* Footer Copyright */
         .footer-box {
             margin-top: 2.5rem;
-            padding-top: 1.25rem;
+            padding-top: 1.15rem;
             border-top: 1px solid #E2E8F0;
             text-align: center;
-            font-size: 0.85rem;
+            font-size: 0.84rem;
             color: #94A3B8;
             font-weight: 500;
         }
@@ -181,32 +285,78 @@ def apply_custom_styles() -> None:
             text-decoration: underline !important;
         }
     </style>
-    """, unsafe_allow_html=True)
+    """,
+        unsafe_allow_html=True,
+    )
 
 
 def render_header() -> None:
-    """Menampilkan header judul bersih aplikasi."""
-    st.markdown("""
+    """Menampilkan header judul bersih aplikasi beserta informasi database aktif."""
+    db_name = get_active_scimago_name()
+    st.markdown(
+        f"""
     <div class="header-box">
-        <div class="main-title">Scraper & Pengunduh Artikel Ilmiah</div>
-        <div class="subtitle">Ekstraksi publikasi Google Scholar, klasifikasi Scopus & SINTA, analisis sitasi, dan pengunduh PDF artikel via DOI.</div>
+        <div>
+            <div class="main-title">Scraper & Pengunduh Artikel Ilmiah</div>
+            <div class="subtitle">Ekstraksi publikasi Google Scholar, klasifikasi Scopus & SINTA, analisis sitasi, dan pengunduh PDF artikel via DOI.</div>
+        </div>
+        <div class="db-badge">SCImagoJR: {db_name}</div>
     </div>
-    """, unsafe_allow_html=True)
+    """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_captcha_alert(title: str, description: str) -> None:
+    """Menampilkan banner peringatan CAPTCHA yang konsisten."""
+    st.markdown(
+        f"""
+    <div class="captcha-box">
+        <div class="captcha-title">{title}</div>
+        <div class="captcha-desc">{description}</div>
+    </div>
+    """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_log_console(logs: List[str], title: str, expanded: bool, height: int = 160) -> None:
+    """Menampilkan panel log aktivitas monospace dengan auto-scroll ke baris terbaru."""
+    with st.expander(f"{title} ({len(logs)})", expanded=expanded):
+        log_text = "\n".join(logs[-80:]) if logs else "Belum ada aktivitas tercatat."
+        st.text_area(title, value=log_text, height=height, disabled=True, label_visibility="collapsed")
+        if logs and expanded:
+            st.components.v1.html(
+                """
+                <script>
+                (function scrollLogs() {
+                    try {
+                        const doc = window.parent.document;
+                        doc.querySelectorAll('textarea[disabled]').forEach(t => {
+                            t.scrollTop = t.scrollHeight;
+                        });
+                    } catch (e) {}
+                })();
+                </script>
+                """,
+                height=0,
+                width=0,
+            )
 
 
 def init_session_state() -> None:
     """Menginisialisasi variabel session state Streamlit."""
-    defaults = {
-        'job': None,
-        'selected_history_df': None,
-        'active_dataset_name': "",
-        'job_was_running': False,
-        'author_items': [{'id': 0, 'value': "K_X8HzoAAAAJ"}],
-        'next_author_id': 1,
-        'dl_job': None,
-        'dl_was_running': False,
-        'dl_extracted_dois': [],
-        'dl_subfolder_name': ""
+    defaults: Dict[str, Any] = {
+        "job": None,
+        "job_was_running": False,
+        "author_items": [{"id": 0, "value": "K_X8HzoAAAAJ"}],
+        "next_author_id": 1,
+        "dl_job": None,
+        "dl_was_running": False,
+        "dl_extracted_dois": [],
+        "dl_item_meta": {},
+        "dl_subfolder_name": "",
+        "scraper_template_rows": [],
     }
     for key, default_val in defaults.items():
         if key not in st.session_state:
@@ -214,82 +364,301 @@ def init_session_state() -> None:
 
 
 # ==============================================================================
-# 2. TAB 1: SCRAPER PUBLIKASI
+# 2. FUNGSI CACHE DATA (OPTIMASI KECEPATAN ANTARMUKA)
 # ==============================================================================
+
+@st.cache_data(show_spinner=False)
+def load_excel_file_cached(file_path: str, mtime: float, filename: str) -> pd.DataFrame:
+    """Membaca & menormalisasi seluruh sheet dari satu berkas Excel (di-cache berdasarkan mtime)."""
+    del mtime  # digunakan sebagai cache invalidation key
+    frames: List[pd.DataFrame] = []
+    xl = pd.ExcelFile(file_path)
+    for s_name in xl.sheet_names:
+        df_sub = pd.read_excel(xl, sheet_name=s_name)
+        if df_sub is None or df_sub.empty:
+            continue
+        if "Profil Dosen" in df_sub.columns and not df_sub["Profil Dosen"].isnull().all():
+            df_sub["Profil Dosen"] = df_sub["Profil Dosen"].apply(
+                lambda x: standardize_author_name(str(x)) if pd.notna(x) else "-"
+            )
+        else:
+            raw_base = filename.replace("scholar_", "").replace(".xlsx", "")
+            author_guess = s_name if len(xl.sheet_names) > 1 else raw_base.split("_")[0]
+            df_sub["Profil Dosen"] = standardize_author_name(author_guess)
+
+        if "DOI" in df_sub.columns and not df_sub["DOI"].isnull().all():
+            df_sub["DOI"] = df_sub["DOI"].apply(
+                lambda x: clean_doi(str(x)) if pd.notna(x) and str(x).strip() not in ("", "-") else "-"
+            )
+        else:
+            df_sub["DOI"] = "-"
+
+        df_sub["Sumber Berkas"] = filename
+        frames.append(df_sub)
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+@st.cache_data(show_spinner=False)
+def build_merged_excel_bytes(file_keys: Tuple[Tuple[str, float, str], ...]) -> bytes:
+    """Menyusun berkas Excel gabungan ber-hyperlink dari daftar berkas terpilih (di-cache)."""
+    frames = [load_excel_file_cached(p, mt, fn) for p, mt, fn in file_keys]
+    non_empty = [f for f in frames if not f.empty]
+    if not non_empty:
+        return b""
+
+    raw_df = pd.concat(non_empty, ignore_index=True)
+    export_df = order_publication_columns(raw_df.copy(), exclude_cols={"Sumber Berkas"})
+    export_df["No"] = range(1, len(export_df) + 1)
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        export_df.to_excel(writer, sheet_name="Semua Publikasi", index=False)
+        apply_hyperlinks_to_sheet(writer.sheets["Semua Publikasi"])
+
+        if "Profil Dosen" in export_df.columns and export_df["Profil Dosen"].nunique() > 1:
+            seen_sheets = {"semua publikasi"}
+            for p_name, group in export_df.groupby("Profil Dosen", sort=False):
+                sheet_clean = _RE_SHEET_INVALID.sub("", str(p_name)).strip()[:28] or "Dosen"
+                unique_s_name = sheet_clean
+                counter = 1
+                while unique_s_name.lower() in seen_sheets:
+                    unique_s_name = f"{sheet_clean[:25]}_{counter}"
+                    counter += 1
+                seen_sheets.add(unique_s_name.lower())
+                group.to_excel(writer, sheet_name=unique_s_name, index=False)
+                apply_hyperlinks_to_sheet(writer.sheets[unique_s_name])
+
+    return buf.getvalue()
+
+
+@st.cache_data(show_spinner=False)
+def build_summary_excel_bytes(summary_df: pd.DataFrame) -> bytes:
+    """Mengonversi tabel ringkasan menjadi berkas Excel di memori (di-cache)."""
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        summary_df.to_excel(writer, index=False, sheet_name="Ringkasan Publikasi")
+        apply_hyperlinks_to_sheet(writer.sheets["Ringkasan Publikasi"])
+    return buf.getvalue()
+
+
+@st.cache_data(show_spinner=False)
+def extract_dois_from_upload_cached(file_bytes: bytes, filename: str) -> List[str]:
+    """Mengekstrak daftar DOI dari berkas unggahan (di-cache berdasarkan isi & nama file)."""
+    return extract_dois_from_file(io.BytesIO(file_bytes), filename)
+
+
+@st.cache_data(show_spinner=False)
+def get_publikasi_template_bytes() -> bytes:
+    return build_publikasi_template()
+
+
+@st.cache_data(show_spinner=False)
+def get_artikel_template_bytes() -> bytes:
+    return build_artikel_template()
+
+
+@st.cache_data(show_spinner=False)
+def parse_publikasi_template_cached(file_bytes: bytes, filename: str) -> List[Dict[str, Any]]:
+    return parse_publikasi_template(file_bytes, filename)
+
+
+@st.cache_data(show_spinner=False)
+def parse_artikel_template_cached(file_bytes: bytes, filename: str) -> Optional[List[Dict[str, Any]]]:
+    return parse_artikel_template(file_bytes, filename)
+
+
+@st.cache_data(show_spinner=False)
+def build_articles_zip_cached(file_keys: Tuple[Tuple[str, float], ...], base_dir: str = "") -> bytes:
+    """Membungkus seluruh artikel PDF terunduh ke arsip ZIP, mempertahankan struktur subfolder."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for pdf_path, _ in file_keys:
+            if os.path.exists(pdf_path):
+                arcname = os.path.relpath(pdf_path, base_dir) if base_dir else os.path.basename(pdf_path)
+                zf.write(pdf_path, arcname=arcname)
+    return buf.getvalue()
+
+
+# ==============================================================================
+# 3. TAB 1: SCRAPER PUBLIKASI
+# ==============================================================================
+
+def _render_manual_author_inputs(is_running: bool) -> List[str]:
+    """Merender slot input ID/URL dosen manual dan mengembalikan daftar ID unik."""
+    st.markdown('<span class="field-label">ID Author atau URL Google Scholar</span>', unsafe_allow_html=True)
+
+    if not st.session_state.get("author_items"):
+        st.session_state.author_items = [{"id": 0, "value": "K_X8HzoAAAAJ"}]
+        st.session_state.next_author_id = 1
+
+    is_multiple = len(st.session_state.author_items) > 1
+
+    for i, item in enumerate(st.session_state.author_items):
+        if is_multiple:
+            c_num, c_field, c_del = st.columns([0.55, 8.65, 0.8])
+            with c_num:
+                st.markdown(
+                    f"<div style='padding-top: 9px; font-weight: 600; color: #065F46;'>#{i + 1}</div>",
+                    unsafe_allow_html=True,
+                )
+            with c_field:
+                item["value"] = st.text_input(
+                    f"ID Author / URL #{i + 1}",
+                    value=item.get("value", ""),
+                    key=f"author_input_{item['id']}",
+                    placeholder=f"Contoh ID atau URL profil dosen ke-{i + 1}...",
+                    disabled=is_running,
+                    label_visibility="collapsed",
+                )
+            with c_del:
+                if st.button("Hapus", key=f"btn_del_{item['id']}", disabled=is_running, help=f"Hapus slot dosen #{i + 1}"):
+                    st.session_state.author_items = [
+                        it for it in st.session_state.author_items if it["id"] != item["id"]
+                    ]
+                    if not st.session_state.author_items:
+                        st.session_state.author_items = [{"id": st.session_state.next_author_id, "value": ""}]
+                        st.session_state.next_author_id += 1
+                    st.rerun()
+        else:
+            item["value"] = st.text_input(
+                "ID Author atau URL Google Scholar",
+                value=item.get("value", ""),
+                key=f"author_input_{item['id']}",
+                placeholder="Contoh: K_X8HzoAAAAJ atau link profil Google Scholar",
+                help="Masukkan ID author atau URL profil lengkap Google Scholar.",
+                disabled=is_running,
+                label_visibility="collapsed",
+            )
+
+    if st.button("+ Tambah ID / URL", disabled=is_running, help="Tambah slot profil dosen lain untuk scraping batch"):
+        st.session_state.author_items.append({"id": st.session_state.next_author_id, "value": ""})
+        st.session_state.next_author_id += 1
+        st.rerun()
+
+    gathered_ids: List[str] = []
+    for it in st.session_state.author_items:
+        raw_val = it.get("value", "").strip()
+        for token in raw_val.replace(",", "\n").split("\n"):
+            clean = token.strip()
+            if clean:
+                aid = extract_author_id(clean)
+                if aid and aid not in gathered_ids:
+                    gathered_ids.append(aid)
+    return gathered_ids
+
+
+def _render_template_author_inputs(is_running: bool) -> List[str]:
+    """Merender unduh template, unggah berkas isian, dan pratinjau validasi daftar dosen."""
+    col_info, col_tpl = st.columns([3, 1.2])
+    with col_info:
+        st.markdown('<span class="field-label">Unggah Daftar Dosen (Bulk)</span>', unsafe_allow_html=True)
+        st.caption("Unduh template, isi satu dosen per baris, lalu unggah kembali berkasnya (.xlsx / .csv).")
+    with col_tpl:
+        st.download_button(
+            "Unduh Template",
+            data=get_publikasi_template_bytes(),
+            file_name="template_daftar_dosen.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key="btn_tpl_publikasi",
+        )
+
+    uploaded = st.file_uploader(
+        "Unggah berkas daftar dosen",
+        type=["xlsx", "xls", "csv"],
+        disabled=is_running,
+        key="scraper_template_upload",
+        label_visibility="collapsed",
+    )
+    if uploaded is not None:
+        try:
+            st.session_state.scraper_template_rows = parse_publikasi_template_cached(
+                uploaded.getvalue(), uploaded.name
+            )
+        except Exception as ex:
+            st.error(f"Gagal membaca berkas `{uploaded.name}`: {ex}")
+            st.session_state.scraper_template_rows = []
+        if not st.session_state.scraper_template_rows:
+            st.warning(
+                "Tidak ditemukan kolom/isi 'ID / URL Google Scholar' pada berkas. "
+                "Pastikan menggunakan template yang disediakan."
+            )
+
+    rows: List[Dict[str, Any]] = st.session_state.get("scraper_template_rows") or []
+    if not rows:
+        return []
+
+    valid_ids = [r["ID Scholar"] for r in rows if r["Status"] == "Valid"]
+    n_dup = sum(1 for r in rows if r["Status"] == "Duplikat")
+    n_bad = sum(1 for r in rows if r["Status"] == "Format Tidak Dikenali")
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Dosen Valid", len(valid_ids))
+    m2.metric("Duplikat (Dilewati)", n_dup)
+    m3.metric("Format Tidak Dikenali", n_bad)
+
+    st.dataframe(
+        pd.DataFrame(rows),
+        use_container_width=True,
+        hide_index=True,
+        height=min(38 + 35 * len(rows), 260),
+        column_config={
+            "Status": st.column_config.TextColumn("Status", help="Hanya baris berstatus Valid yang akan diproses."),
+        },
+    )
+    if n_bad:
+        st.caption("Baris berstatus 'Format Tidak Dikenali' tidak akan diproses. Periksa kembali ID/URL pada berkas.")
+    return valid_ids
+
 
 def render_scraper_tab() -> None:
     """Merender tab formulir input dan monitor real-time scraping publikasi."""
     job: Optional[ScrapingJob] = st.session_state.job
-    # Job dianggap aktif hanya jika thread berjalan dan tidak sedang diminta berhenti
     is_running = bool(job and job.is_running and not job.stop_requested)
 
-    # Form Input
-    with st.container():
-        st.markdown("<label style='font-size: 0.95rem; font-weight: 600; color: #1E293B; margin-bottom: 6px; display: inline-block;'>ID Author atau URL Google Scholar</label>", unsafe_allow_html=True)
+    with st.container(border=True):
+        author_mode = st.radio(
+            "Metode Input Dosen",
+            options=["Input Manual", "Unggah Template (Bulk)"],
+            horizontal=True,
+            disabled=is_running,
+            key="scraper_input_mode",
+            label_visibility="collapsed",
+        )
 
-        if not st.session_state.get('author_items'):
-            st.session_state.author_items = [{'id': 0, 'value': "K_X8HzoAAAAJ"}]
-            st.session_state.next_author_id = 1
+        if author_mode == "Input Manual":
+            gathered_ids = _render_manual_author_inputs(is_running)
+        else:
+            gathered_ids = _render_template_author_inputs(is_running)
 
-        is_multiple = len(st.session_state.author_items) > 1
-
-        for i, item in enumerate(st.session_state.author_items):
-            if is_multiple:
-                c_num, c_field, c_del = st.columns([0.6, 8.4, 1.0])
-                with c_num:
-                    st.markdown(f"<div style='padding-top: 10px; font-weight: 600; color: #065F46;'>#{i+1}</div>", unsafe_allow_html=True)
-                with c_field:
-                    val = st.text_input(
-                        f"ID Author / URL #{i+1}",
-                        value=item.get('value', ''),
-                        key=f"author_input_{item['id']}",
-                        placeholder=f"Contoh ID atau URL profil dosen ke-{i+1}...",
-                        disabled=is_running,
-                        label_visibility="collapsed"
-                    )
-                    item['value'] = val
-                with c_del:
-                    if st.button("✕", key=f"btn_del_{item['id']}", disabled=is_running, help=f"Hapus slot dosen #{i+1}"):
-                        st.session_state.author_items = [it for it in st.session_state.author_items if it['id'] != item['id']]
-                        if not st.session_state.author_items:
-                            st.session_state.author_items = [{'id': st.session_state.next_author_id, 'value': ''}]
-                            st.session_state.next_author_id += 1
-                        st.rerun()
-            else:
-                val = st.text_input(
-                    "ID Author atau URL Google Scholar",
-                    value=item.get('value', ''),
-                    key=f"author_input_{item['id']}",
-                    placeholder="Contoh: K_X8HzoAAAAJ atau link profil",
-                    help="Masukkan ID author atau URL profil lengkap Google Scholar.",
-                    disabled=is_running,
-                    label_visibility="collapsed"
-                )
-                item['value'] = val
-
-        # Tombol Tambah ID
-        if st.button("+ Tambah ID / URL", disabled=is_running, help="Tambah slot profil dosen lain untuk scraping batch"):
-            st.session_state.author_items.append({'id': st.session_state.next_author_id, 'value': ''})
-            st.session_state.next_author_id += 1
-            st.rerun()
-
-        st.markdown("<div style='margin-bottom: 0.6rem;'></div>", unsafe_allow_html=True)
+        st.markdown("<div style='height: 0.4rem;'></div>", unsafe_allow_html=True)
 
         col_y1, col_y2, col_lim = st.columns(3)
         with col_y1:
             start_year = st.number_input("Tahun Mulai", min_value=1990, max_value=2030, value=2023, step=1, disabled=is_running)
             speed_option = st.selectbox(
-                "Jeda Scrapping",
+                "Jeda Scraping",
                 options=[
                     "Santai / Aman (2.0 - 3.5 detik)",
                     "Standar (1.5 - 2.5 detik)",
-                    "Cepat (0.8 - 1.5 detik)"
+                    "Cepat (0.8 - 1.5 detik)",
                 ],
                 index=0,
-                disabled=is_running
+                disabled=is_running,
             )
         with col_y2:
             end_year = st.number_input("Tahun Akhir", min_value=1990, max_value=2030, value=2026, step=1, disabled=is_running)
+            browser_mode_display = st.selectbox(
+                "Tampilan Browser",
+                options=[
+                    "Muncul Jika CAPTCHA Saja (Otomatis)",
+                    "Selalu Tampak",
+                    "Headless Penuh",
+                ],
+                index=0,
+                disabled=is_running,
+                help="Browser berjalan tenang di latar belakang dan hanya muncul jika Google meminta verifikasi CAPTCHA.",
+            )
         with col_lim:
             max_pubs = st.number_input(
                 "Batas Artikel per Dosen (0 = Semua)",
@@ -298,103 +667,89 @@ def render_scraper_tab() -> None:
                 value=0,
                 step=5,
                 help="Isi angka (misal 5 atau 10) untuk pengujian cepat per profil dosen.",
-                disabled=is_running
+                disabled=is_running,
             )
 
-        if speed_option.startswith("Santai"):
-            min_delay, max_delay = 2.0, 3.5
-        elif speed_option.startswith("Standar"):
-            min_delay, max_delay = 1.5, 2.5
+        speed_map = {
+            "Santai": (2.0, 3.5),
+            "Standar": (1.5, 2.5),
+            "Cepat": (0.8, 1.5),
+        }
+        min_delay, max_delay = next(
+            (v for k, v in speed_map.items() if speed_option.startswith(k)),
+            (2.0, 3.5),
+        )
+
+        if "CAPTCHA" in browser_mode_display:
+            browser_mode = "auto"
+        elif "Selalu Tampak" in browser_mode_display:
+            browser_mode = "tampak"
         else:
-            min_delay, max_delay = 0.8, 1.5
+            browser_mode = "headless"
 
-    # Tombol Aksi Tunggal (Mulai / Berhenti)
-    if not is_running:
-        active_inputs = [it.get('value', '').strip() for it in st.session_state.author_items if it.get('value', '').strip()]
-        btn_label = f"Mulai Scraping Batch ({len(active_inputs)} Dosen)" if len(active_inputs) > 1 else "Mulai"
-        if st.button(btn_label, type="primary", use_container_width=True):
-            if start_year > end_year:
-                st.error("Tahun mulai tidak boleh lebih besar dari tahun akhir.")
-            else:
-                gathered_ids = []
-                for it in st.session_state.author_items:
-                    raw_val = it.get('value', '').strip()
-                    if not raw_val:
-                        continue
-                    for token in raw_val.replace(',', '\n').split('\n'):
-                        clean = token.strip()
-                        if clean:
-                            aid = extract_author_id(clean)
-                            if aid and aid not in gathered_ids:
-                                gathered_ids.append(aid)
+        st.markdown("<div style='height: 0.35rem;'></div>", unsafe_allow_html=True)
 
-                if not gathered_ids:
-                    st.error("Silakan masukkan minimal 1 ID Author atau URL Google Scholar yang valid.")
+        if not is_running:
+            btn_label = f"Mulai Scraping Batch ({len(gathered_ids)} Dosen)" if len(gathered_ids) > 1 else "Mulai Scraping"
+            if st.button(btn_label, type="primary", use_container_width=True, disabled=not gathered_ids):
+                if start_year > end_year:
+                    st.error("Tahun mulai tidak boleh lebih besar dari tahun akhir.")
                 else:
-                    # Pastikan job sebelumnya berhenti sepenuhnya jika masih ada
-                    if job and job.thread and job.thread.is_alive():
-                        job.stop(wait=True, timeout=2.5)
-                        job.is_running = False
+                    if not gathered_ids:
+                        st.error("Silakan masukkan minimal 1 ID Author atau URL Google Scholar yang valid.")
+                    else:
+                        if job and job.thread and job.thread.is_alive():
+                            job.stop(wait=True, timeout=2.5)
+                            job.is_running = False
 
-                    new_job = ScrapingJob(
-                        author_id=gathered_ids if len(gathered_ids) > 1 else gathered_ids[0],
-                        start_year=int(start_year),
-                        end_year=int(end_year),
-                        headless=False,
-                        min_delay=min_delay,
-                        max_delay=max_delay,
-                        max_pubs=int(max_pubs) if max_pubs > 0 else None
-                    )
-                    st.session_state.job = new_job
-                    st.session_state.job_was_running = True
-                    new_job.start()
+                        new_job = ScrapingJob(
+                            author_id=gathered_ids if len(gathered_ids) > 1 else gathered_ids[0],
+                            start_year=int(start_year),
+                            end_year=int(end_year),
+                            browser_mode=browser_mode,
+                            min_delay=min_delay,
+                            max_delay=max_delay,
+                            max_pubs=int(max_pubs) if max_pubs > 0 else None,
+                        )
+                        st.session_state.job = new_job
+                        st.session_state.job_was_running = True
+                        new_job.start()
+                        st.rerun()
+        else:
+            if st.button("Berhenti", type="secondary", use_container_width=True):
+                if job:
+                    job.stop(wait=False)
+                    st.session_state.job_was_running = False
                     st.rerun()
-    else:
-        if st.button("Berhenti", type="secondary", use_container_width=True):
-            if job:
-                job.stop(wait=False)
-                st.session_state.job_was_running = False
-                st.rerun()
 
-    st.markdown("---")
+    st.markdown("<div style='height: 0.5rem;'></div>", unsafe_allow_html=True)
 
-    # Monitor Real-Time via Streamlit Fragment
     @st.fragment(run_every="1s" if is_running else None)
     def render_live_monitor() -> None:
         current_job: Optional[ScrapingJob] = st.session_state.job
 
         if not current_job:
-            st.info("Masukkan ID Author dan tentukan parameter di atas, lalu klik Mulai.")
+            st.info("Masukkan ID Author dan tentukan parameter di atas, lalu klik Mulai Scraping.")
             return
 
-        # Deteksi otomatis penyelesaian pekerjaan untuk sinkronisasi tombol
-        if st.session_state.get('job_was_running', False) and (not current_job.is_running or current_job.stop_requested):
+        if st.session_state.get("job_was_running", False) and (not current_job.is_running or current_job.stop_requested):
             st.session_state.job_was_running = False
             st.rerun(scope="app")
 
-        # Peringatan CAPTCHA (Bila muncul)
         if current_job.is_captcha:
-            st.markdown("""
-            <div class="captcha-box">
-                <div class="captcha-title">Verifikasi Robot Terdeteksi di Google Chrome</div>
-                <div class="captcha-desc">
-                    Google meminta verifikasi CAPTCHA. Buka jendela Google Chrome di komputer Anda dan selesaikan verifikasi.
-                    Sistem akan otomatis melanjutkan proses begitu verifikasi selesai.
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+            render_captcha_alert(
+                "Verifikasi Robot Terdeteksi di Google Chrome",
+                "Google meminta verifikasi CAPTCHA. Jendela Google Chrome telah otomatis dimunculkan ke layar. "
+                "Silakan selesaikan verifikasi di Chrome agar proses scraping otomatis berlanjut.",
+            )
 
-        is_batch = getattr(current_job, 'is_batch', False)
+        is_batch = getattr(current_job, "is_batch", False)
 
-        # Kartu Metrik Ringkas
         col_m1, col_m2, col_m3, col_m4 = st.columns(4)
         with col_m1:
-            if current_job.stop_requested:
-                status_text = "Berhenti"
-            elif current_job.is_running:
-                status_text = "Berjalan"
-            else:
-                status_text = "Selesai"
+            status_text = (
+                "Berhenti" if current_job.stop_requested else ("Berjalan" if current_job.is_running else "Selesai")
+            )
             st.metric("Status", status_text)
         with col_m2:
             if is_batch:
@@ -404,21 +759,24 @@ def render_scraper_tab() -> None:
         with col_m3:
             st.metric("Data Tersimpan", len(current_job.records))
         with col_m4:
-            range_key = 'Total Sitasi Periode'
+            range_key = "Total Sitasi Periode"
             total_range_cites = sum(r.get(range_key, 0) for r in current_job.records if range_key in r)
             if total_range_cites == 0:
                 range_key_alt = f"Total Sitasi ({current_job.start_year}-{current_job.end_year})"
                 total_range_cites = sum(r.get(range_key_alt, 0) for r in current_job.records if range_key_alt in r)
             st.metric(f"Sitasi ({current_job.start_year}–{current_job.end_year})", total_range_cites)
 
-        # Indikator Progres
+        # Progress Bar
         if is_batch and current_job.total_authors > 0:
             a_done = max(0, current_job.current_author_idx - 1)
             pub_pct = (current_job.current_idx / max(1, current_job.total_pubs)) if current_job.total_pubs > 0 else 0
             total_pct = min(1.0, max(0.0, (a_done + pub_pct) / current_job.total_authors))
-            curr_author_tag = getattr(current_job.active_scraper, 'author_name', current_job.author_id)
+            curr_author_tag = getattr(current_job.active_scraper, "author_name", current_job.author_id)
             title_snippet = f" — {current_job.current_title[:38]}..." if current_job.current_title else ""
-            bar_text = f"{int(total_pct * 100)}% — Dosen {current_job.current_author_idx}/{current_job.total_authors} ({curr_author_tag}) | Artikel {current_job.current_idx}/{current_job.total_pubs or '-'}{title_snippet}"
+            bar_text = (
+                f"{int(total_pct * 100)}% — Dosen {current_job.current_author_idx}/{current_job.total_authors} "
+                f"({curr_author_tag}) | Artikel {current_job.current_idx}/{current_job.total_pubs or '-'}{title_snippet}"
+            )
             st.progress(total_pct, text=bar_text)
         elif current_job.total_pubs > 0:
             pct = min(1.0, current_job.current_idx / current_job.total_pubs)
@@ -427,73 +785,63 @@ def render_scraper_tab() -> None:
         elif current_job.is_running and not current_job.stop_requested:
             st.progress(0.0, text=current_job.status or "Memulai proses...")
 
-        # Log Aktivitas
-        with st.expander(f"Log Aktivitas ({len(current_job.logs)})", expanded=bool(current_job.is_running and not current_job.stop_requested)):
-            log_text = "\n".join(current_job.logs[-80:]) if current_job.logs else "Belum ada aktivitas tercatat."
-            st.text_area("Console", value=log_text, height=160, disabled=True, label_visibility="collapsed")
-            st.components.v1.html(
-                """
-                <script>
-                function scrollLogToBottom() {
-                    try {
-                        const doc = window.parent.document;
-                        const textareas = doc.querySelectorAll('textarea');
-                        textareas.forEach(t => {
-                            t.scrollTop = t.scrollHeight;
-                        });
-                    } catch (e) {}
-                }
-                scrollLogToBottom();
-                setTimeout(scrollLogToBottom, 50);
-                setTimeout(scrollLogToBottom, 150);
-                </script>
-                """,
-                height=0,
-                width=0
-            )
+        render_log_console(
+            current_job.logs,
+            title="Log Aktivitas",
+            expanded=bool(current_job.is_running and not current_job.stop_requested),
+            height=165,
+        )
 
-        # Preview Data & Aksi Berkas
         if current_job.records:
             if is_batch:
-                # Mode Batch (Selalu Berkas Terpisah per Dosen)
                 st.markdown(f"#### Hasil Scraping Batch ({len(current_job.batch_results)} Dosen — Berkas Terpisah)")
-                summary_data = []
-                for b in current_job.batch_results:
-                    summary_data.append({
-                        'No': b['index'],
-                        'Nama Dosen': b['author_name'],
-                        'ID Scholar': b['author_id'],
-                        'Jumlah Artikel': b['total_pubs'],
-                        'Nama Berkas': b['filename']
-                    })
+                summary_data = [
+                    {
+                        "No": b["index"],
+                        "Nama Dosen": b["author_name"],
+                        "ID Scholar": b["author_id"],
+                        "Jumlah Artikel": b["total_pubs"],
+                        "Nama Berkas": b["filename"],
+                    }
+                    for b in current_job.batch_results
+                ]
                 if summary_data:
                     st.dataframe(pd.DataFrame(summary_data), use_container_width=True, hide_index=True)
 
                 if current_job.batch_results:
-                    author_names = [b['author_name'] for b in current_job.batch_results]
+                    author_names = [b["author_name"] for b in current_job.batch_results]
                     sel_author = st.selectbox("Pilih Dosen untuk Pratinjau Publikasi:", options=author_names)
-                    sel_item = next((b for b in current_job.batch_results if b['author_name'] == sel_author), None)
-                    if sel_item and sel_item.get('records'):
+                    sel_item = next((b for b in current_job.batch_results if b["author_name"] == sel_author), None)
+                    if sel_item and sel_item.get("records"):
                         st.caption(f"Lokasi berkas: `{sel_item.get('xlsx_file')}`")
-                        st.dataframe(pd.DataFrame(sel_item['records']), use_container_width=True, height=280, hide_index=True)
+                        st.dataframe(
+                            pd.DataFrame(sel_item["records"]),
+                            column_config=TABLE_COLUMN_CONFIG,
+                            use_container_width=True,
+                            height=280,
+                            hide_index=True,
+                        )
 
-                if st.button("Buka Hasil", key="btn_open_batch_sep", use_container_width=True):
+                if st.button("Buka Folder Hasil", key="btn_open_batch_sep", use_container_width=True):
                     open_output_folder(OUTPUT_DIR)
                     st.toast("Folder 'hasil_scraping' telah dibuka.")
-
             else:
-                # Mode Profil Tunggal
-                author_display = getattr(current_job, 'author_name', current_job.author_id)
+                author_display = getattr(current_job, "author_name", current_job.author_id)
                 fallback_name = f"{current_job.author_id}_{current_job.start_year}_{current_job.end_year}.xlsx".lower()
-                filename_display = getattr(current_job, 'filename', fallback_name)
-                file_path_display = getattr(current_job, 'xlsx_file', f"{OUTPUT_DIR}/{filename_display}")
+                filename_display = getattr(current_job, "filename", fallback_name)
+                file_path_display = getattr(current_job, "xlsx_file", f"{OUTPUT_DIR}/{filename_display}")
 
                 st.markdown(f"#### Data Publikasi: {author_display}")
                 st.caption(f"Lokasi berkas: `{file_path_display}`")
-                df = pd.DataFrame(current_job.records)
-                st.dataframe(df, use_container_width=True, height=320, hide_index=True)
+                st.dataframe(
+                    pd.DataFrame(current_job.records),
+                    column_config=TABLE_COLUMN_CONFIG,
+                    use_container_width=True,
+                    height=320,
+                    hide_index=True,
+                )
 
-                if st.button("Buka Hasil", key="btn_open_single", use_container_width=True):
+                if st.button("Buka Folder Hasil", key="btn_open_single", use_container_width=True):
                     open_output_folder(OUTPUT_DIR)
                     st.toast("Folder 'hasil_scraping' telah dibuka.")
 
@@ -501,118 +849,120 @@ def render_scraper_tab() -> None:
 
 
 # ==============================================================================
-# 3. TAB 2: ANALISIS PUBLIKASI & SITASI
+# 4. TAB 2: ANALISIS PUBLIKASI & SITASI
 # ==============================================================================
 
-# Palet warna visual untuk 8 kategori baku publikasi
-CATEGORY_COLORS: Dict[str, str] = {
-    'Jurnal Nasional': '#10B981',                           # emerald
-    'Jurnal Nasional Terakreditasi (Sinta)': '#047857',     # dark emerald
-    'Jurnal Internasional': '#38BDF8',                      # light blue
-    'Jurnal Internasional Bereputasi (Scopus)': '#1D4ED8',  # royal blue
-    'Seminar Nasional': '#F59E0B',                          # amber
-    'Seminar Internasional': '#D97706',                      # dark amber / orange
-    'Buku': '#8B5CF6',                                      # purple
-    'Paten': '#EC4899',                                     # rose
-}
-
-
 def build_summary_table(df: pd.DataFrame, years: List[int]) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Menyusun matriks tabel standar akreditasi dan dataframe numerik untuk chart."""
-    matrix = {cat: {y: 0 for y in years} for cat in PUBLICATION_CATEGORIES}
+    """Menyusun matriks tabel standar akreditasi secara vektorisasi (cepat) dan dataframe numerik."""
+    cats = df["Kategori Publikasi"].where(df["Kategori Publikasi"].isin(PUBLICATION_CATEGORIES))
+    if cats.isna().any():
+        missing_mask = cats.isna()
+        cats = cats.copy()
+        cats.loc[missing_mask] = df.loc[missing_mask].apply(classify_publication_category, axis=1)
 
-    for _, row in df.iterrows():
-        cat = row.get('Kategori Publikasi')
-        if cat not in matrix:
-            cat = classify_publication_category(row)
-        y = row.get('Clean_Year')
-        if pd.notna(y) and int(y) in matrix.get(cat, {}):
-            matrix[cat][int(y)] += 1
+    valid_mask = df["Clean_Year"].isin(years)
+    ct = pd.crosstab(cats[valid_mask], df.loc[valid_mask, "Clean_Year"].astype(int))
+    ct = ct.reindex(index=PUBLICATION_CATEGORIES, columns=years, fill_value=0)
 
-    display_rows = []
-    numeric_rows = []
-    col_totals = {y: 0 for y in years}
-    grand_total = 0
+    numeric_df = ct.copy()
+    numeric_df.columns = [str(y) for y in years]
+    numeric_df["Total"] = numeric_df.sum(axis=1)
+    numeric_df.insert(0, "Jenis Publikasi", numeric_df.index)
+    numeric_df = numeric_df.reset_index(drop=True)
 
-    for cat in PUBLICATION_CATEGORIES:
-        display_dict = {'Jenis Publikasi': cat}
-        numeric_dict = {'Jenis Publikasi': cat}
-        row_total = 0
-        for y in years:
-            val = matrix[cat][y]
-            row_total += val
-            col_totals[y] += val
-            display_dict[str(y)] = val if val > 0 else '-'
-            numeric_dict[str(y)] = val
-        display_dict['Total'] = row_total
-        numeric_dict['Total'] = row_total
-        grand_total += row_total
-        display_rows.append(display_dict)
-        numeric_rows.append(numeric_dict)
+    col_totals = {str(y): int(ct[y].sum()) for y in years}
+    grand_total = sum(col_totals.values())
+    total_row = {"Jenis Publikasi": "Total", **col_totals, "Total": grand_total}
+    numeric_df = pd.concat([numeric_df, pd.DataFrame([total_row])], ignore_index=True)
 
-    # Baris Total di baris paling bawah
-    total_display_dict = {'Jenis Publikasi': 'Total'}
-    total_numeric_dict = {'Jenis Publikasi': 'Total'}
-    for y in years:
-        total_display_dict[str(y)] = col_totals[y]
-        total_numeric_dict[str(y)] = col_totals[y]
-    total_display_dict['Total'] = grand_total
-    total_numeric_dict['Total'] = grand_total
-    display_rows.append(total_display_dict)
-    numeric_rows.append(total_numeric_dict)
+    display_df = numeric_df.copy()
+    year_str_cols = [str(y) for y in years]
+    last_idx = len(display_df) - 1
+    for col in year_str_cols:
+        display_df[col] = [
+            "-" if (idx < last_idx and val == 0) else str(int(val))
+            for idx, val in enumerate(numeric_df[col])
+        ]
+    display_df["Total"] = numeric_df["Total"].astype(int).astype(str)
 
-    return pd.DataFrame(display_rows), pd.DataFrame(numeric_rows)
+    return display_df, numeric_df
 
 
-def render_analytics_tab() -> None:
-    """Merender tab analisis publikasi & sitasi dari berkas Excel di folder hasil dengan dukungan multi-file dan visualisasi rapi."""
-    col_a_head, col_a_act = st.columns([2.7, 1.3])
-    with col_a_head:
-        st.markdown("### Analisis Publikasi & Sitasi")
-        st.write("Analisis publikasi dosen langsung dari berkas Excel di folder hasil scraping. Anda dapat memilih beberapa berkas sekaligus.")
-    with col_a_act:
-        if st.button("Buka Folder Hasil", key="btn_open_folder_analytics", use_container_width=True, help="Buka folder hasil_scraping langsung di komputer"):
-            open_output_folder(OUTPUT_DIR)
-            st.toast("Folder 'hasil_scraping' telah dibuka.")
-        btn_download_excel_placeholder = st.empty()
+def _style_chart(fig: Any, height: int = 380, margin: Optional[Dict[str, int]] = None) -> Any:
+    """Menerapkan gaya visual konsisten dan bersih pada grafik Plotly."""
+    fig.update_layout(
+        height=height,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family="sans-serif", color="#1E293B", size=12),
+        title_font=dict(size=14, color="#0F172A"),
+        margin=margin or dict(t=45, b=40, l=35, r=20),
+        xaxis=dict(gridcolor="#F1F5F9", zerolinecolor="#E2E8F0"),
+        yaxis=dict(gridcolor="#F1F5F9", zerolinecolor="#E2E8F0"),
+    )
+    return fig
 
-    # 1. Pindai seluruh berkas Excel di folder hasil
+
+def _scan_output_excel_files() -> List[Dict[str, Any]]:
+    """Memindai berkas Excel di folder hasil scraping dan mengurutkannya dari terbaru."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     found_files: Dict[str, str] = {}
-    if os.path.exists(OUTPUT_DIR):
-        for f in os.listdir(OUTPUT_DIR):
-            if f.endswith('.xlsx') and not f.startswith('~$'):
-                found_files[f] = os.path.join(OUTPUT_DIR, f)
-    if os.path.exists("hasil_sitasi"):
-        for f in os.listdir("hasil_sitasi"):
-            if f.endswith('.xlsx') and not f.startswith('~$') and f not in found_files:
-                found_files[f] = os.path.join("hasil_sitasi", f)
+    for folder in (OUTPUT_DIR, "hasil_sitasi"):
+        if os.path.isdir(folder):
+            for fname in os.listdir(folder):
+                if fname.endswith(".xlsx") and not fname.startswith("~$") and fname not in found_files:
+                    found_files[fname] = os.path.join(folder, fname)
 
     file_items: List[Dict[str, Any]] = []
     for f_name, full_path in found_files.items():
         try:
             stat = os.stat(full_path)
-            mod_time = datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M')
+            mod_time = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
             size_kb = round(stat.st_size / 1024, 1)
             file_items.append({
-                'filename': f_name,
-                'path': full_path,
-                'label': f"{f_name} ({size_kb} KB — {mod_time})",
-                'mtime': stat.st_mtime
+                "filename": f_name,
+                "path": full_path,
+                "label": f"{f_name} ({size_kb} KB — {mod_time})",
+                "mtime": stat.st_mtime,
             })
-        except Exception:
-            pass
-    file_items.sort(key=lambda x: x['mtime'], reverse=True)
+        except OSError:
+            continue
+    file_items.sort(key=lambda x: x["mtime"], reverse=True)
+    return file_items
 
+
+def render_analytics_tab() -> None:
+    """Merender tab analisis publikasi & sitasi dengan dukungan multi-file dan cache cepat."""
+    col_a_head, col_a_act = st.columns([2.7, 1.3])
+    with col_a_head:
+        st.markdown("### Analisis Publikasi & Sitasi")
+        st.write(
+            "Analisis publikasi dosen langsung dari berkas Excel di folder hasil scraping. "
+            "Anda dapat memilih beberapa berkas sekaligus."
+        )
+    with col_a_act:
+        if st.button(
+            "Buka Folder Hasil",
+            key="btn_open_folder_analytics",
+            use_container_width=True,
+            help="Buka folder hasil_scraping langsung di komputer",
+        ):
+            open_output_folder(OUTPUT_DIR)
+            st.toast("Folder 'hasil_scraping' telah dibuka.")
+        btn_download_excel_placeholder = st.empty()
+
+    file_items = _scan_output_excel_files()
     if not file_items:
-        st.info("Belum ada berkas Excel di folder `hasil_scraping/`. Silakan jalankan penarikan publikasi pada tab Publikasi terlebih dahulu.")
+        st.info(
+            "Belum ada berkas Excel di folder `hasil_scraping/`. "
+            "Silakan jalankan penarikan publikasi pada tab Publikasi terlebih dahulu."
+        )
         return
 
-    # 2. Pilihan Multi-Excel
-    all_file_labels = [item['label'] for item in file_items]
-    label_to_item = {item['label']: item for item in file_items}
+    all_file_labels = [item["label"] for item in file_items]
+    label_to_item = {item["label"]: item for item in file_items}
 
-    def on_select_all_toggle():
+    def on_select_all_toggle() -> None:
         if st.session_state.get("analytics_select_all_files", False):
             st.session_state["analytics_multiselect_files"] = all_file_labels
         else:
@@ -622,42 +972,29 @@ def render_analytics_tab() -> None:
     with col_ctrl2:
         st.markdown("<div style='padding-top: 28px;'></div>", unsafe_allow_html=True)
         st.checkbox("Pilih Semua", value=False, key="analytics_select_all_files", on_change=on_select_all_toggle)
-
     with col_ctrl1:
         selected_labels = st.multiselect(
             "Pilih Berkas Excel untuk Dianalisis (Bisa Lebih dari 1):",
             options=all_file_labels,
             default=[all_file_labels[0]],
             key="analytics_multiselect_files",
-            help="Pilih satu atau beberapa berkas Excel hasil scraping untuk digabung dan dianalisis bersama."
+            help="Pilih satu atau beberapa berkas Excel hasil scraping untuk digabung dan dianalisis bersama.",
         )
 
     if not selected_labels:
         st.warning("Silakan pilih minimal 1 berkas Excel untuk menampilkan analisis.")
         return
 
-    # Baca seluruh berkas yang dipilih dan gabungkan
+    # Muat seluruh berkas terpilih dari cache
     dfs: List[pd.DataFrame] = []
+    file_keys: List[Tuple[str, float, str]] = []
     for lbl in selected_labels:
         f_info = label_to_item[lbl]
-        f_path = f_info['path']
         try:
-            xl = pd.ExcelFile(f_path)
-            for s_name in xl.sheet_names:
-                df_sub = pd.read_excel(f_path, sheet_name=s_name)
-                if df_sub is not None and not df_sub.empty:
-                    if 'Profil Dosen' in df_sub.columns and not df_sub['Profil Dosen'].isnull().all():
-                        df_sub['Profil Dosen'] = df_sub['Profil Dosen'].apply(lambda x: standardize_author_name(str(x)) if pd.notna(x) else '-')
-                    else:
-                        raw_base = f_info['filename'].replace('scholar_', '').replace('.xlsx', '')
-                        author_guess = s_name if len(xl.sheet_names) > 1 else raw_base.split('_')[0]
-                        df_sub['Profil Dosen'] = standardize_author_name(author_guess)
-                    if 'DOI' in df_sub.columns and not df_sub['DOI'].isnull().all():
-                        df_sub['DOI'] = df_sub['DOI'].apply(lambda x: clean_doi(str(x)) if pd.notna(x) and str(x).strip() not in ['', '-'] else '-')
-                    else:
-                        df_sub['DOI'] = '-'
-                    df_sub['Sumber Berkas'] = f_info['filename']
-                    dfs.append(df_sub)
+            df_loaded = load_excel_file_cached(f_info["path"], f_info["mtime"], f_info["filename"])
+            if not df_loaded.empty:
+                dfs.append(df_loaded)
+                file_keys.append((f_info["path"], f_info["mtime"], f_info["filename"]))
         except Exception as ex:
             st.error(f"Gagal membaca berkas `{f_info['filename']}`: {ex}")
 
@@ -667,47 +1004,14 @@ def render_analytics_tab() -> None:
 
     raw_df = pd.concat(dfs, ignore_index=True)
 
-    # Buat satu file Excel gabungan dari seluruh berkas terpilih untuk tombol unduh di col_a_act
-    merged_excel_buf = io.BytesIO()
-    with pd.ExcelWriter(merged_excel_buf, engine='openpyxl') as writer:
-        desired_order = [
-            'No', 'Profil Dosen', 'Judul Publikasi', 'Penulis (Authors)', 'Status Penulis',
-            'Nama Jurnal / Prosiding', 'Publisher', 'Jenis Jurnal', 'Terindeks',
-            'Kategori Publikasi', 'Tanggal Terbit', 'Tahun', 'Vol/No/Hal'
-        ]
-        sitasi_cols = [c for c in raw_df.columns if re.match(r'^Sitasi\s+\d{4}$', c)]
-        sitasi_cols = sorted(sitasi_cols, key=lambda x: int(re.search(r'\d{4}', x).group(0)))
-        desired_order.extend(sitasi_cols)
-        desired_order.extend(['Total Sitasi Periode', 'Total Sitasi (All)', 'Link Artikel', 'DOI'])
-
-        export_df = raw_df.copy()
-        ordered_cols = [c for c in desired_order if c in export_df.columns] + [c for c in export_df.columns if c not in desired_order and c != 'Sumber Berkas']
-        export_df = export_df[ordered_cols]
-        export_df['No'] = range(1, len(export_df) + 1)
-
-        # Sheet utama gabungan
-        export_df.to_excel(writer, sheet_name="Semua Publikasi", index=False)
-
-        # Jika memuat lebih dari 1 dosen/berkas, sertakan sheet untuk masing-masing profil
-        if 'Profil Dosen' in export_df.columns and export_df['Profil Dosen'].nunique() > 1:
-            seen_sheets = {"semua publikasi"}
-            for p_name, group in export_df.groupby('Profil Dosen', sort=False):
-                sheet_clean = re.sub(r'[:\\/?*\[\]]', '', str(p_name)).strip()[:28] or "Dosen"
-                counter = 1
-                unique_s_name = sheet_clean
-                while unique_s_name.lower() in seen_sheets:
-                    unique_s_name = f"{sheet_clean[:25]}_{counter}"
-                    counter += 1
-                seen_sheets.add(unique_s_name.lower())
-                group.to_excel(writer, sheet_name=unique_s_name, index=False)
-
-    merged_excel_bytes = merged_excel_buf.getvalue()
+    # Tombol unduh Excel gabungan (di-cache berdasarkan file_keys)
+    merged_excel_bytes = build_merged_excel_bytes(tuple(file_keys))
     ts_now = datetime.now().strftime("%Y%m%d_%H%M%S")
     if len(selected_labels) > 1:
         merged_dl_name = f"gabungan_{len(selected_labels)}_berkas_{ts_now}.xlsx".lower()
         dl_btn_label = f"Unduh {len(selected_labels)} Berkas (.xlsx)"
     else:
-        single_base = selected_labels[0].split(' (')[0].replace('.xlsx', '')
+        single_base = selected_labels[0].split(" (")[0].replace(".xlsx", "")
         merged_dl_name = f"{single_base}_{ts_now}.xlsx".lower()
         dl_btn_label = "Unduh Berkas (.xlsx)"
 
@@ -719,433 +1023,450 @@ def render_analytics_tab() -> None:
         use_container_width=True,
         type="primary",
         key="btn_download_selected_excel",
-        help="Unduh data seluruh berkas Excel yang dipilih dalam satu file Excel (.xlsx)"
+        help="Unduh data seluruh berkas Excel yang dipilih dalam satu file Excel (.xlsx)",
     )
 
-    dataset_name = f"{len(selected_labels)} Berkas Excel" if len(selected_labels) > 1 else selected_labels[0].split(' (')[0]
-
-    # Filter Dosen jika data memuat lebih dari 1 dosen
     analytics_df = raw_df.copy()
-    if 'Profil Dosen' in analytics_df.columns and analytics_df['Profil Dosen'].nunique() > 1:
-        dosen_opts = ["Semua Dosen (Gabungan)"] + sorted([str(x) for x in analytics_df['Profil Dosen'].dropna().unique()])
+    if "Profil Dosen" in analytics_df.columns and analytics_df["Profil Dosen"].nunique() > 1:
+        dosen_opts = ["Semua Dosen (Gabungan)"] + sorted(str(x) for x in analytics_df["Profil Dosen"].dropna().unique())
         selected_dosen_filter = st.selectbox("Filter Dosen untuk Analisis:", options=dosen_opts, key="analytics_dosen_filter")
         if selected_dosen_filter != "Semua Dosen (Gabungan)":
-            analytics_df = analytics_df[analytics_df['Profil Dosen'] == selected_dosen_filter]
-            dataset_name = f"{dataset_name} — {selected_dosen_filter}"
+            analytics_df = analytics_df[analytics_df["Profil Dosen"] == selected_dosen_filter].copy()
 
-    # Pastikan Kategori Publikasi tersedia
-    if 'Kategori Publikasi' not in analytics_df.columns or analytics_df['Kategori Publikasi'].isnull().any():
-        analytics_df['Kategori Publikasi'] = analytics_df.apply(classify_publication_category, axis=1)
+    if "Kategori Publikasi" not in analytics_df.columns or analytics_df["Kategori Publikasi"].isnull().any():
+        analytics_df["Kategori Publikasi"] = analytics_df.apply(classify_publication_category, axis=1)
 
-    # Ekstrak Tahun Publikasi Bersih
-    year_col = 'Tahun' if 'Tahun' in analytics_df.columns else ('Tahun Terbit' if 'Tahun Terbit' in analytics_df.columns else None)
+    year_col = "Tahun" if "Tahun" in analytics_df.columns else ("Tahun Terbit" if "Tahun Terbit" in analytics_df.columns else None)
     if year_col:
-        analytics_df['Clean_Year'] = pd.to_numeric(analytics_df[year_col], errors='coerce')
+        analytics_df["Clean_Year"] = pd.to_numeric(analytics_df[year_col], errors="coerce")
+    elif "Tanggal Terbit" in analytics_df.columns:
+        extracted_y = analytics_df["Tanggal Terbit"].astype(str).str.extract(r"\b(20\d{2}|19\d{2})\b")[0]
+        analytics_df["Clean_Year"] = pd.to_numeric(extracted_y, errors="coerce")
     else:
-        if 'Tanggal Terbit' in analytics_df.columns:
-            extracted_y = analytics_df['Tanggal Terbit'].astype(str).str.extract(r'\b(20\d{2}|19\d{2})\b')[0]
-            analytics_df['Clean_Year'] = pd.to_numeric(extracted_y, errors='coerce')
-        else:
-            analytics_df['Clean_Year'] = None
+        analytics_df["Clean_Year"] = pd.NA
 
-    # Kolom sitasi per tahun jika ada
-    year_cols = [c for c in analytics_df.columns if re.match(r'^Sitasi\s+\d{4}$', c)]
-    year_cols = sorted(year_cols, key=lambda x: int(re.search(r'\d{4}', x).group(0)))
+    year_cols = sorted(
+        (c for c in analytics_df.columns if _RE_SITASI_COL.match(str(c))),
+        key=lambda c: int(_RE_SITASI_COL.match(str(c)).group(1)),  # type: ignore[union-attr]
+    )
 
-    # Kolom total periode & lifetime sitasi
-    if 'Total Sitasi Periode' in analytics_df.columns:
-        range_col = 'Total Sitasi Periode'
+    if "Total Sitasi Periode" in analytics_df.columns:
+        range_col = "Total Sitasi Periode"
     else:
-        range_cols = [c for c in analytics_df.columns if 'Total Sitasi (' in c]
+        range_cols = [c for c in analytics_df.columns if "Total Sitasi (" in str(c)]
         range_col = range_cols[0] if range_cols else None
 
-    if 'Total Sitasi (All)' in analytics_df.columns:
-        lifetime_col = 'Total Sitasi (All)'
+    if "Total Sitasi (All)" in analytics_df.columns:
+        lifetime_col = "Total Sitasi (All)"
     else:
-        lifetime_col = 'Total Sitasi (Sepanjang Masa)' if 'Total Sitasi (Sepanjang Masa)' in analytics_df.columns else None
+        lifetime_col = "Total Sitasi (Sepanjang Masa)" if "Total Sitasi (Sepanjang Masa)" in analytics_df.columns else None
 
-    title_col = 'Judul Publikasi' if 'Judul Publikasi' in analytics_df.columns else 'Judul'
+    title_col = "Judul Publikasi" if "Judul Publikasi" in analytics_df.columns else "Judul"
 
     st.markdown("---")
 
-    # 3. Ringkasan KPI
+    # Ringkasan KPI
     kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+    tot_range = int(pd.to_numeric(analytics_df[range_col], errors="coerce").sum()) if range_col else 0
+    tot_life = int(pd.to_numeric(analytics_df[lifetime_col], errors="coerce").sum()) if lifetime_col else 0
+    avg_cites = round(tot_range / len(analytics_df), 1) if len(analytics_df) > 0 else 0
     with kpi1:
-        st.metric("Total Publikasi", len(analytics_df))
+        st.metric("Total Publikasi", f"{len(analytics_df):,}")
     with kpi2:
-        tot_range = int(analytics_df[range_col].sum()) if range_col else 0
-        st.metric("Total Sitasi Periode", tot_range)
+        st.metric("Total Sitasi Periode", f"{tot_range:,}")
     with kpi3:
-        tot_life = int(analytics_df[lifetime_col].sum()) if lifetime_col else 0
-        st.metric("Total Sitasi Keseluruhan", tot_life)
+        st.metric("Total Sitasi Keseluruhan", f"{tot_life:,}")
     with kpi4:
-        avg_cites = round(tot_range / len(analytics_df), 1) if len(analytics_df) > 0 else 0
-        st.metric("Rata-rata Sitasi/Publikasi", avg_cites)
+        st.metric("Rata-rata Sitasi / Publikasi", avg_cites)
 
     st.markdown("---")
 
-    # 4. TABEL STANDAR AKREDITASI (JENIS PUBLIKASI PER TAHUN)
+    # Tabel Standar Akreditasi
     st.markdown("#### Tabel Ringkasan Jenis Publikasi")
     st.caption("Matriks baku publikasi berdasarkan klasifikasi akreditasi jurnal, seminar, buku, dan paten.")
 
-    # Deteksi rentang tahun
-    valid_years = sorted([int(y) for y in analytics_df['Clean_Year'].dropna().unique() if 1990 <= y <= 2035])
-    cite_years = sorted([int(re.search(r'\d{4}', c).group(0)) for c in year_cols])
+    valid_years = sorted(int(y) for y in analytics_df["Clean_Year"].dropna().unique() if 1990 <= y <= 2035)
+    cite_years = sorted(int(_RE_SITASI_COL.match(str(c)).group(1)) for c in year_cols)  # type: ignore[union-attr]
 
     if cite_years:
         target_year_range = list(range(min(cite_years), max(cite_years) + 1))
     elif valid_years:
-        if any(2023 <= y <= 2026 for y in valid_years):
-            target_year_range = [2023, 2024, 2025, 2026]
-        else:
-            target_year_range = valid_years[-4:]
+        target_year_range = [2023, 2024, 2025, 2026] if any(2023 <= y <= 2026 for y in valid_years) else valid_years[-4:]
     else:
         target_year_range = [2023, 2024, 2025, 2026]
 
-    # Filter pilihan tahun untuk tabel
-    col_yr_ctrl1, col_yr_ctrl2 = st.columns([2, 1])
-    with col_yr_ctrl1:
-        year_filter_mode = st.radio(
-            "Pilihan Kolom Tahun:",
-            options=[
-                f"Tahun Target ({min(target_year_range)} - {max(target_year_range)})",
-                f"Semua Tahun dalam Berkas ({min(valid_years)} - {max(valid_years)})" if valid_years and (min(valid_years) < min(target_year_range) or max(valid_years) > max(target_year_range)) else f"Semua Tahun ({min(target_year_range)} - {max(target_year_range)})"
-            ],
-            horizontal=True,
-            key="analytics_year_filter_mode"
-        )
-    if "Semua Tahun dalam Berkas" in year_filter_mode and valid_years:
-        selected_table_years = list(range(min(valid_years), max(valid_years) + 1))
-    else:
-        selected_table_years = target_year_range
+    has_wider_years = bool(valid_years and (min(valid_years) < min(target_year_range) or max(valid_years) > max(target_year_range)))
+    year_filter_mode = st.radio(
+        "Pilihan Kolom Tahun:",
+        options=[
+            f"Tahun Target ({min(target_year_range)} - {max(target_year_range)})",
+            f"Semua Tahun dalam Berkas ({min(valid_years)} - {max(valid_years)})"
+            if has_wider_years
+            else f"Semua Tahun ({min(target_year_range)} - {max(target_year_range)})",
+        ],
+        horizontal=True,
+        key="analytics_year_filter_mode",
+    )
+    selected_table_years = (
+        list(range(min(valid_years), max(valid_years) + 1))
+        if ("Semua Tahun dalam Berkas" in year_filter_mode and valid_years)
+        else target_year_range
+    )
 
     summary_display_df, summary_numeric_df = build_summary_table(analytics_df, selected_table_years)
-
     st.dataframe(summary_display_df, use_container_width=True, hide_index=True)
 
-    # Tombol Ekspor Tabel Ringkasan
-    col_exp1, col_exp2, col_exp3 = st.columns([1, 1, 2])
+    col_exp1, col_exp2, _ = st.columns([1, 1, 2])
     with col_exp1:
-        csv_data = summary_display_df.to_csv(index=False).encode('utf-8')
         st.download_button(
             label="Unduh Tabel (CSV)",
-            data=csv_data,
-            file_name=f"ringkasan_jenis_publikasi_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            data=summary_display_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"ringkasan_jenis_publikasi_{ts_now}.csv",
             mime="text/csv",
-            use_container_width=True
+            use_container_width=True,
         )
     with col_exp2:
-        excel_buffer = io.BytesIO()
-        with pd.ExcelWriter(excel_buffer, engine='openpyxl') as writer:
-            summary_display_df.to_excel(writer, index=False, sheet_name="Ringkasan Publikasi")
         st.download_button(
             label="Unduh Tabel (Excel)",
-            data=excel_buffer.getvalue(),
-            file_name=f"ringkasan_jenis_publikasi_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+            data=build_summary_excel_bytes(summary_display_df),
+            file_name=f"ringkasan_jenis_publikasi_{ts_now}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True
+            use_container_width=True,
         )
 
     st.markdown("---")
 
-    # 5. VISUALISASI GRAFIK (CHARTS)
+    # Visualisasi Grafik
     st.markdown("#### Visualisasi Grafik")
 
     col_chart_top1, col_chart_top2 = st.columns(2)
+    chart_sub_df = summary_numeric_df[summary_numeric_df["Jenis Publikasi"] != "Total"].copy()
+
     with col_chart_top1:
-        # Stacked Bar Chart: Distribusi Jenis Publikasi per Tahun
-        chart_sub_df = summary_numeric_df[summary_numeric_df['Jenis Publikasi'] != 'Total'].copy()
         melted_df = chart_sub_df.melt(
-            id_vars=['Jenis Publikasi'],
+            id_vars=["Jenis Publikasi"],
             value_vars=[str(y) for y in selected_table_years],
-            var_name='Tahun',
-            value_name='Jumlah'
+            var_name="Tahun",
+            value_name="Jumlah",
         )
         fig_trend = px.bar(
             melted_df,
-            x='Tahun',
-            y='Jumlah',
-            color='Jenis Publikasi',
+            x="Tahun",
+            y="Jumlah",
+            color="Jenis Publikasi",
             color_discrete_map=CATEGORY_COLORS,
-            barmode='stack',
-            text='Jumlah',
-            title="Tren Jenis Publikasi per Tahun"
+            barmode="stack",
+            text="Jumlah",
+            title="Tren Jenis Publikasi per Tahun",
         )
-        fig_trend.update_traces(textposition='inside', insidetextanchor='middle')
+        fig_trend.update_traces(textposition="inside", insidetextanchor="middle")
         fig_trend.for_each_trace(lambda t: t.update(text=[str(v) if v > 0 else "" for v in t.y]))
+        _style_chart(fig_trend, height=440, margin=dict(t=48, b=115, l=35, r=15))
         fig_trend.update_layout(
-            height=450,
-            margin=dict(t=50, b=120, l=40, r=20),
-            legend=dict(
-                orientation="h",
-                yanchor="top",
-                y=-0.22,
-                xanchor="center",
-                x=0.5,
-                font=dict(size=11)
-            )
+            legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5, font=dict(size=11))
         )
         st.plotly_chart(fig_trend, use_container_width=True)
 
     with col_chart_top2:
-        # Donut Chart: Proporsi Keseluruhan
-        cat_totals = chart_sub_df[['Jenis Publikasi', 'Total']].copy()
-        cat_totals = cat_totals[cat_totals['Total'] > 0]
+        cat_totals = chart_sub_df.loc[chart_sub_df["Total"] > 0, ["Jenis Publikasi", "Total"]]
         if not cat_totals.empty:
             fig_donut = px.pie(
                 cat_totals,
-                names='Jenis Publikasi',
-                values='Total',
-                color='Jenis Publikasi',
+                names="Jenis Publikasi",
+                values="Total",
+                color="Jenis Publikasi",
                 color_discrete_map=CATEGORY_COLORS,
-                hole=0.45,
-                title="Proporsi Kategori Publikasi"
+                hole=0.48,
+                title="Proporsi Kategori Publikasi",
             )
+            _style_chart(fig_donut, height=440, margin=dict(t=48, b=30, l=15, r=135))
             fig_donut.update_layout(
-                height=420,
-                margin=dict(t=50, b=30, l=20, r=140),
-                legend=dict(
-                    orientation="v",
-                    yanchor="middle",
-                    y=0.5,
-                    xanchor="left",
-                    x=1.02,
-                    font=dict(size=11)
-                )
+                legend=dict(orientation="v", yanchor="middle", y=0.5, xanchor="left", x=1.02, font=dict(size=11))
             )
             st.plotly_chart(fig_donut, use_container_width=True)
         else:
             st.info("Belum ada publikasi pada rentang tahun ini.")
 
-    # Grafik Sitasi & Peran Penulis jika datanya tersedia
     if year_cols:
         st.markdown("---")
         col_c_sit1, col_c_sit2 = st.columns(2)
         with col_c_sit1:
-            st.markdown("##### Pertumbuhan Sitasi per Tahun")
-            yearly_sums = {int(re.search(r'\d{4}', c).group(0)): int(analytics_df[c].sum()) for c in year_cols}
-            trend_sit_df = pd.DataFrame(list(yearly_sums.items()), columns=['Tahun', 'Jumlah Sitasi'])
+            yearly_sums = {
+                int(_RE_SITASI_COL.match(str(c)).group(1)): int(pd.to_numeric(analytics_df[c], errors="coerce").sum())  # type: ignore[union-attr]
+                for c in year_cols
+            }
+            trend_sit_df = pd.DataFrame(list(yearly_sums.items()), columns=["Tahun", "Jumlah Sitasi"])
             fig_sit_trend = px.bar(
                 trend_sit_df,
-                x='Tahun',
-                y='Jumlah Sitasi',
-                text='Jumlah Sitasi',
-                color='Jumlah Sitasi',
-                color_continuous_scale='Greens'
+                x="Tahun",
+                y="Jumlah Sitasi",
+                text="Jumlah Sitasi",
+                color="Jumlah Sitasi",
+                color_continuous_scale="Greens",
+                title="Pertumbuhan Sitasi per Tahun",
             )
-            fig_sit_trend.update_traces(textposition='outside')
-            fig_sit_trend.update_layout(
-                xaxis=dict(tickmode='linear'),
-                height=360,
-                margin=dict(t=30, b=30, l=30, r=20),
-                coloraxis_showscale=False
-            )
+            fig_sit_trend.update_traces(textposition="outside")
+            _style_chart(fig_sit_trend, height=360, margin=dict(t=45, b=30, l=35, r=15))
+            fig_sit_trend.update_layout(xaxis=dict(tickmode="linear"), coloraxis_showscale=False)
             st.plotly_chart(fig_sit_trend, use_container_width=True)
 
         with col_c_sit2:
-            st.markdown("##### Top 10 Publikasi Terbanyak Disitasi")
             sort_col = range_col or lifetime_col or year_cols[-1]
             top_df = analytics_df.sort_values(by=sort_col, ascending=False).head(10).copy()
-            top_df['Judul_Short'] = top_df[title_col].apply(lambda x: str(x)[:40] + '...' if len(str(x)) > 40 else str(x))
-
+            top_df["Judul_Short"] = top_df[title_col].apply(
+                lambda x: (str(x)[:40] + "...") if len(str(x)) > 40 else str(x)
+            )
             fig_top = px.bar(
                 top_df,
                 x=sort_col,
-                y='Judul_Short',
-                orientation='h',
+                y="Judul_Short",
+                orientation="h",
                 text=sort_col,
                 color=sort_col,
-                color_continuous_scale='Greens'
+                color_continuous_scale="Greens",
+                title="Top 10 Publikasi Terbanyak Disitasi",
+                labels={"Judul_Short": ""},
             )
-            fig_top.update_layout(
-                yaxis=dict(autorange="reversed"),
-                height=360,
-                margin=dict(t=30, b=30, l=20, r=20),
-                coloraxis_showscale=False
-            )
+            _style_chart(fig_top, height=360, margin=dict(t=45, b=30, l=15, r=20))
+            fig_top.update_layout(yaxis=dict(autorange="reversed"), coloraxis_showscale=False)
             st.plotly_chart(fig_top, use_container_width=True)
 
-    if 'Status Penulis' in analytics_df.columns:
+    if "Status Penulis" in analytics_df.columns:
         st.markdown("---")
-        st.markdown("##### Peran Penulis")
-        status_counts = analytics_df['Status Penulis'].value_counts().reset_index()
-        status_counts.columns = ['Status Penulis', 'Jumlah']
+        status_counts = analytics_df["Status Penulis"].value_counts().reset_index()
+        status_counts.columns = ["Status Penulis", "Jumlah"]
         fig_status = px.pie(
             status_counts,
-            names='Status Penulis',
-            values='Jumlah',
-            color='Status Penulis',
-            color_discrete_map={'Penulis Pertama': '#059669', 'Penulis Anggota': '#A7F3D0'},
-            hole=0.45
+            names="Status Penulis",
+            values="Jumlah",
+            color="Status Penulis",
+            color_discrete_map={"Penulis Pertama": "#059669", "Penulis Anggota": "#A7F3D0"},
+            hole=0.48,
+            title="Distribusi Peran Penulis",
         )
+        _style_chart(fig_status, height=320, margin=dict(t=45, b=45, l=20, r=20))
         fig_status.update_layout(
-            height=320,
-            margin=dict(t=30, b=40, l=20, r=20),
-            legend=dict(
-                orientation="h",
-                yanchor="top",
-                y=-0.15,
-                xanchor="center",
-                x=0.5
-            )
+            legend=dict(orientation="h", yanchor="top", y=-0.12, xanchor="center", x=0.5)
         )
         st.plotly_chart(fig_status, use_container_width=True)
 
-    # Pratinjau Data Lengkap
+    # Pratinjau Data Lengkap dengan Pencarian & Filter Kategori
     with st.expander(f"Pratinjau Data Lengkap ({len(analytics_df)} Baris)"):
-        st.dataframe(analytics_df, use_container_width=True, height=260, hide_index=True)
+        f_col1, f_col2 = st.columns([2, 1.5])
+        with f_col1:
+            search_kw = st.text_input(
+                "Cari judul, jurnal, atau penulis:",
+                placeholder="Ketik kata kunci pencarian...",
+                key="analytics_table_search",
+            )
+        with f_col2:
+            cat_opts = ["Semua Kategori"] + sorted(analytics_df["Kategori Publikasi"].dropna().unique().tolist())
+            sel_cat = st.selectbox("Filter Kategori:", options=cat_opts, key="analytics_table_cat")
+
+        filtered_preview = analytics_df.drop(columns=["Clean_Year"], errors="ignore")
+        if sel_cat != "Semua Kategori":
+            filtered_preview = filtered_preview[filtered_preview["Kategori Publikasi"] == sel_cat]
+        if search_kw.strip():
+            kw = search_kw.strip().lower()
+            mask = filtered_preview.astype(str).apply(lambda col: col.str.lower().str.contains(kw, regex=False)).any(axis=1)
+            filtered_preview = filtered_preview[mask]
+
+        st.dataframe(
+            filtered_preview,
+            column_config=TABLE_COLUMN_CONFIG,
+            use_container_width=True,
+            height=300,
+            hide_index=True,
+        )
 
 
 # ==============================================================================
-# 4. TAB 3: UNDUH ARTIKEL ILMIAH (DOI)
+# 5. TAB 3: UNDUH ARTIKEL ILMIAH (DOI)
 # ==============================================================================
 
 def render_downloader_tab() -> None:
     """Merender tab formulir ekstraksi DOI dan pengunduhan artikel PDF ilmiah via Open Access & Sci-Hub."""
-    dl_job: Optional[ArticleDownloaderJob] = st.session_state.get('dl_job')
+    dl_job: Optional[ArticleDownloaderJob] = st.session_state.get("dl_job")
     is_running = bool(dl_job and dl_job.is_running and not dl_job.stop_requested)
 
-    st.markdown("#### Pengunduh Artikel Ilmiah Berbasis DOI")
-    st.caption("Pindai DOI otomatis dari berkas dokumen atau teks bebas, lalu unduh artikel PDF secara hybrid via Open Access & Sci-Hub.")
-
-    col_in1, col_in2 = st.columns([1, 1], gap="medium")
-
-    with col_in1:
-        st.markdown("<label style='font-size: 0.95rem; font-weight: 600; color: #1E293B; margin-bottom: 6px; display: inline-block;'>Sumber Daftar DOI</label>", unsafe_allow_html=True)
-        input_mode = st.radio(
-            "Pilih Metode Input:",
-            options=["Unggah Dokumen", "Tempel Teks DOI"],
-            horizontal=True,
-            disabled=is_running,
-            label_visibility="collapsed"
+    col_dl_head, col_dl_tpl = st.columns([3, 1.2])
+    with col_dl_head:
+        st.markdown("#### Pengunduh Artikel Ilmiah Berbasis DOI")
+        st.caption(
+            "Unggah template daftar DOI (mendukung subfolder per kategori & nama file kustom), dokumen bebas, atau tempel teks DOI."
+        )
+    with col_dl_tpl:
+        st.download_button(
+            "Unduh Template (.xlsx)",
+            data=get_artikel_template_bytes(),
+            file_name="template_daftar_doi.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key="btn_tpl_artikel",
+            help="Unduh template Excel dengan kolom DOI, Folder / Kategori (opsional), dan Nama File (opsional).",
         )
 
-        extracted_dois: List[str] = []
-        target_subfolder = ""
+    with st.container(border=True):
+        col_in1, col_in2 = st.columns([1, 1], gap="medium")
 
-        if input_mode == "Unggah Dokumen":
-            uploaded = st.file_uploader(
-                "Unggah berkas yang memuat DOI:",
-                type=["xlsx", "xls", "docx", "pdf", "txt", "csv"],
+        with col_in1:
+            st.markdown('<span class="field-label">Sumber Daftar DOI</span>', unsafe_allow_html=True)
+            input_mode = st.radio(
+                "Pilih Metode Input:",
+                options=["Unggah Dokumen", "Tempel Teks DOI"],
+                horizontal=True,
                 disabled=is_running,
-                help="Mendukung Excel (.xlsx, .xls), Word (.docx), PDF (.pdf), serta berkas Teks (.txt, .csv)."
+                label_visibility="collapsed",
             )
-            if uploaded:
-                base_name = os.path.splitext(uploaded.name)[0]
-                target_subfolder = base_name
-                extracted_dois = extract_dois_from_file(uploaded, uploaded.name)
-                st.session_state.dl_extracted_dois = extracted_dois
-                st.session_state.dl_subfolder_name = target_subfolder
+
+            extracted_dois: List[str] = []
+            item_meta: Dict[str, Dict[str, str]] = {}
+            target_subfolder = ""
+
+            if input_mode == "Unggah Dokumen":
+                uploaded = st.file_uploader(
+                    "Unggah berkas template atau dokumen yang memuat DOI:",
+                    type=["xlsx", "xls", "docx", "pdf", "txt", "csv"],
+                    disabled=is_running,
+                    help="Mendukung template Excel/CSV (dengan kolom DOI, Folder/Kategori, Nama File) maupun dokumen bebas (.xlsx, .docx, .pdf, .txt, .csv).",
+                )
+                if uploaded:
+                    file_bytes = uploaded.getvalue()
+                    target_subfolder = os.path.splitext(uploaded.name)[0]
+                    template_items = parse_artikel_template_cached(file_bytes, uploaded.name)
+                    if template_items is not None:
+                        extracted_dois = [it["doi"] for it in template_items]
+                        item_meta = {
+                            it["doi"].lower(): {"folder": it["folder"], "filename": it["filename"]}
+                            for it in template_items
+                            if it.get("folder") or it.get("filename")
+                        }
+                    else:
+                        extracted_dois = extract_dois_from_upload_cached(file_bytes, uploaded.name)
+                        item_meta = {}
+                    st.session_state.dl_extracted_dois = extracted_dois
+                    st.session_state.dl_item_meta = item_meta
+                    st.session_state.dl_subfolder_name = target_subfolder
+                else:
+                    extracted_dois = st.session_state.get("dl_extracted_dois", [])
+                    item_meta = st.session_state.get("dl_item_meta", {})
+                    target_subfolder = st.session_state.get("dl_subfolder_name", "")
             else:
-                extracted_dois = st.session_state.get('dl_extracted_dois', [])
-                target_subfolder = st.session_state.get('dl_subfolder_name', '')
+                pasted_text = st.text_area(
+                    "Tempel teks atau daftar DOI:",
+                    placeholder="Contoh:\n10.1016/j.compedu.2020.103980\nhttps://doi.org/10.30762/ijise.v2i3.1887\natau paragraf artikel...",
+                    height=130,
+                    disabled=is_running,
+                )
+                custom_subfolder = st.text_input(
+                    "Nama Subfolder Penyimpanan di 'artikel/':",
+                    value=st.session_state.get("dl_subfolder_name") or f"unduhan_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+                    disabled=is_running,
+                    help="Nama subfolder di dalam folder 'artikel/' tempat menyimpan berkas PDF.",
+                )
+                if pasted_text:
+                    extracted_dois = extract_dois_from_text(pasted_text)
+                    item_meta = {}
+                    target_subfolder = custom_subfolder.strip() or f"unduhan_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                    st.session_state.dl_extracted_dois = extracted_dois
+                    st.session_state.dl_item_meta = {}
+                    st.session_state.dl_subfolder_name = target_subfolder
+                else:
+                    extracted_dois = st.session_state.get("dl_extracted_dois", [])
+                    item_meta = st.session_state.get("dl_item_meta", {})
+                    target_subfolder = custom_subfolder.strip()
 
-        else:
-            pasted_text = st.text_area(
-                "Tempel teks atau daftar DOI:",
-                placeholder="Contoh:\n10.1016/j.compedu.2020.103980\nhttps://doi.org/10.30762/ijise.v2i3.1887\natau paragraf artikel...",
-                height=130,
-                disabled=is_running
-            )
-            custom_subfolder = st.text_input(
-                "Nama Subfolder Penyimpanan di 'artikel/':",
-                value=st.session_state.get('dl_subfolder_name') or f"unduhan_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
-                disabled=is_running,
-                help="Nama subfolder di dalam folder 'artikel/' tempat menyimpan berkas PDF."
-            )
-            if pasted_text:
-                extracted_dois = extract_dois_from_text(pasted_text)
-                target_subfolder = custom_subfolder.strip() or f"unduhan_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-                st.session_state.dl_extracted_dois = extracted_dois
-                st.session_state.dl_subfolder_name = target_subfolder
+        with col_in2:
+            st.markdown('<span class="field-label">Pratinjau & Pengaturan</span>', unsafe_allow_html=True)
+            with st.expander("Pengaturan Mirror & Jeda Unduhan", expanded=False):
+                sel_mirrors = st.multiselect(
+                    "Mirror Sci-Hub Aktif:",
+                    options=DEFAULT_SCIHUB_MIRRORS,
+                    default=DEFAULT_SCIHUB_MIRRORS,
+                    disabled=is_running,
+                    help="Daftar domain mirror Sci-Hub yang diakses via Chrome (Selenium). Domain sci-hub.box digunakan sebagai mirror default.",
+                )
+                delay_val = st.number_input(
+                    "Jeda Antar Unduhan (Detik):",
+                    min_value=0.5,
+                    max_value=10.0,
+                    value=2.0,
+                    step=0.5,
+                    disabled=is_running,
+                    help="Jeda waktu aman antar artikel untuk menjaga stabilitas sesi.",
+                )
+
+            total_found = len(extracted_dois)
+            st.metric("Total DOI Terdeteksi", f"{total_found} Artikel")
+            if target_subfolder:
+                st.caption(f"Folder Output: `{ARTIKEL_DIR}/{sanitize_filename(target_subfolder)}/`")
+
+            if total_found > 0:
+                preview_data: Dict[str, Any] = {
+                    "No": range(1, total_found + 1),
+                    "DOI": [f"https://doi.org/{d}" for d in extracted_dois],
+                }
+                if any(v.get("folder") for v in item_meta.values()):
+                    preview_data["Folder"] = [item_meta.get(d.lower(), {}).get("folder") or "-" for d in extracted_dois]
+                if any(v.get("filename") for v in item_meta.values()):
+                    preview_data["Nama File"] = [item_meta.get(d.lower(), {}).get("filename") or "(Otomatis)" for d in extracted_dois]
+                preview_df = pd.DataFrame(preview_data)
+                st.dataframe(
+                    preview_df,
+                    column_config=TABLE_COLUMN_CONFIG,
+                    height=150,
+                    use_container_width=True,
+                    hide_index=True,
+                )
             else:
-                extracted_dois = st.session_state.get('dl_extracted_dois', [])
-                target_subfolder = custom_subfolder.strip()
+                st.info("Belum ada DOI terdeteksi. Unggah berkas atau tempel teks DOI di sebelah kiri.")
 
-    with col_in2:
-        st.markdown("<label style='font-size: 0.95rem; font-weight: 600; color: #1E293B; margin-bottom: 6px; display: inline-block;'>Pratinjau & Pengaturan</label>", unsafe_allow_html=True)
-        with st.expander("Pengaturan Mirror & Jeda Unduhan", expanded=False):
-            sel_mirrors = st.multiselect(
-                "Mirror Sci-Hub Aktif:",
-                options=DEFAULT_SCIHUB_MIRRORS,
-                default=DEFAULT_SCIHUB_MIRRORS,
-                disabled=is_running,
-                help="Daftar domain mirror Sci-Hub yang diakses via browser Chrome (Selenium) untuk mengatasi CAPTCHA. Domain sci-hub.box digunakan sebagai mirror default utama."
-            )
-            delay_val = st.number_input(
-                "Jeda Antar Unduhan (Detik):",
-                min_value=0.5,
-                max_value=10.0,
-                value=2.0,
-                step=0.5,
-                disabled=is_running,
-                help="Jeda waktu aman antar artikel untuk menjaga stabilitas sesi."
-            )
-
-        total_found = len(extracted_dois)
-        st.metric("Total DOI Terdeteksi", f"{total_found} Artikel")
-        if target_subfolder:
-            clean_sub = sanitize_filename(target_subfolder)
-            st.caption(f"Folder Output: `{ARTIKEL_DIR}/{clean_sub}/`")
-
-        if total_found > 0:
-            preview_df = pd.DataFrame({
-                'No': range(1, total_found + 1),
-                'DOI': [f"https://doi.org/{d}" for d in extracted_dois]
-            })
-            st.dataframe(preview_df, height=130, use_container_width=True, hide_index=True)
-        else:
-            st.info("Belum ada DOI terdeteksi. Unggah berkas atau tempel teks DOI di sebelah kiri.")
-
-    # Tombol Kontrol Mulai / Berhenti
-    st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
-    if not is_running:
-        can_start = len(extracted_dois) > 0
-        if st.button("Mulai Unduh Artikel", type="primary", use_container_width=True, disabled=not can_start):
-            new_dl_job = ArticleDownloaderJob(
-                doi_list=extracted_dois,
-                subfolder_name=target_subfolder,
-                mirrors=sel_mirrors if sel_mirrors else DEFAULT_SCIHUB_MIRRORS,
-                delay_sec=delay_val
-            )
-            st.session_state.dl_job = new_dl_job
-            st.session_state.dl_was_running = True
-            new_dl_job.start()
-            st.rerun()
-    else:
-        if st.button("Hentikan Pengunduhan", type="secondary", use_container_width=True):
-            if dl_job:
-                dl_job.stop()
-                st.session_state.dl_was_running = False
+        st.markdown("<div style='height: 0.35rem;'></div>", unsafe_allow_html=True)
+        if not is_running:
+            if st.button(
+                "Mulai Unduh Artikel",
+                type="primary",
+                use_container_width=True,
+                disabled=len(extracted_dois) == 0,
+            ):
+                new_dl_job = ArticleDownloaderJob(
+                    doi_list=extracted_dois,
+                    subfolder_name=target_subfolder,
+                    mirrors=sel_mirrors or DEFAULT_SCIHUB_MIRRORS,
+                    delay_sec=delay_val,
+                    item_meta=item_meta,
+                )
+                st.session_state.dl_job = new_dl_job
+                st.session_state.dl_was_running = True
+                new_dl_job.start()
                 st.rerun()
+        else:
+            if st.button("Hentikan Pengunduhan", type="secondary", use_container_width=True):
+                if dl_job:
+                    dl_job.stop()
+                    st.session_state.dl_was_running = False
+                    st.rerun()
 
-    st.markdown("---")
+    st.markdown("<div style='height: 0.5rem;'></div>", unsafe_allow_html=True)
 
-    # Monitor Real-Time Pengunduhan via Fragment
     @st.fragment(run_every="1s" if is_running else None)
     def render_dl_live_monitor() -> None:
-        current_job: Optional[ArticleDownloaderJob] = st.session_state.get('dl_job')
+        current_job: Optional[ArticleDownloaderJob] = st.session_state.get("dl_job")
         if not current_job:
             st.info("Pilih berkas atau tempel daftar DOI di atas, lalu klik Mulai Unduh Artikel.")
             return
 
-        if st.session_state.get('dl_was_running', False) and (not current_job.is_running or current_job.stop_requested):
+        if st.session_state.get("dl_was_running", False) and (not current_job.is_running or current_job.stop_requested):
             st.session_state.dl_was_running = False
             st.rerun(scope="app")
 
-        # Peringatan Verifikasi CAPTCHA di Sci-Hub (Bila muncul)
-        if getattr(current_job, 'is_captcha', False):
-            st.markdown("""
-            <div class="captcha-box">
-                <div class="captcha-title">Verifikasi Robot (CAPTCHA) Terdeteksi di Sci-Hub</div>
-                <div class="captcha-desc">
-                    Sci-Hub meminta verifikasi robot. Buka jendela Google Chrome di komputer Anda dan selesaikan verifikasi.<br/>
-                    Sistem akan otomatis melanjutkan pengunduhan begitu verifikasi selesai.
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+        if getattr(current_job, "is_captcha", False):
+            render_captcha_alert(
+                "Verifikasi Robot (CAPTCHA) Terdeteksi di Sci-Hub",
+                "Sci-Hub meminta verifikasi robot. Buka jendela Google Chrome di komputer Anda dan selesaikan verifikasi. "
+                "Sistem akan otomatis melanjutkan pengunduhan begitu verifikasi selesai.",
+            )
 
-        # Metrik Ringkas
         c1, c2, c3, c4 = st.columns(4)
         with c1:
             st_text = "Berhenti" if current_job.stop_requested else ("Berjalan" if current_job.is_running else "Selesai")
@@ -1153,69 +1474,65 @@ def render_downloader_tab() -> None:
         with c2:
             st.metric("Progres", f"{current_job.current_idx} / {current_job.total_items}")
         with c3:
-            succ = sum(1 for r in current_job.results if r['Status'] == 'Berhasil')
+            succ = sum(1 for r in current_job.results if r["Status"] == "Berhasil")
             st.metric("Berhasil Diunduh", succ)
         with c4:
-            fail = sum(1 for r in current_job.results if r['Status'] != 'Berhasil')
+            fail = sum(1 for r in current_job.results if r["Status"] != "Berhasil")
             st.metric("Tidak Ditemukan", fail)
 
-        # Progress Bar
-        pct = (current_job.current_idx / max(1, current_job.total_items)) if current_job.total_items > 0 else 0.0
-        pct = min(1.0, max(0.0, pct))
-        bar_label = f"{int(pct * 100)}% ({current_job.current_idx}/{current_job.total_items}) — {current_job.status}"
-        st.progress(pct, text=bar_label)
+        pct = min(1.0, max(0.0, current_job.current_idx / max(1, current_job.total_items))) if current_job.total_items > 0 else 0.0
+        st.progress(pct, text=f"{int(pct * 100)}% ({current_job.current_idx}/{current_job.total_items}) — {current_job.status}")
 
-        # Log Aktivitas Pengunduhan
-        with st.expander(f"Log Aktivitas Pengunduhan ({len(current_job.logs)})", expanded=bool(current_job.is_running and not current_job.stop_requested)):
-            log_str = "\n".join(current_job.logs[-80:]) if current_job.logs else "Belum ada aktivitas."
-            st.text_area("Console Unduhan", value=log_str, height=150, disabled=True, label_visibility="collapsed")
-            st.components.v1.html(
-                """
-                <script>
-                function scrollDlLog() {
-                    try {
-                        const doc = window.parent.document;
-                        const textareas = doc.querySelectorAll('textarea');
-                        textareas.forEach(t => {
-                            t.scrollTop = t.scrollHeight;
-                        });
-                    } catch (e) {}
-                }
-                scrollDlLog();
-                setTimeout(scrollDlLog, 50);
-                setTimeout(scrollDlLog, 150);
-                </script>
-                """,
-                height=0,
-                width=0
-            )
+        render_log_console(
+            current_job.logs,
+            title="Log Aktivitas Pengunduhan",
+            expanded=bool(current_job.is_running and not current_job.stop_requested),
+            height=155,
+        )
 
-        # Tabel Hasil & Aksi Berkas
         if current_job.results:
             st.markdown(f"#### Hasil Pengunduhan Artikel ({len(current_job.results)} Item)")
             st.caption(f"Lokasi penyimpanan: `{current_job.output_dir}`")
             res_df = pd.DataFrame(current_job.results)
-            display_cols = ['No', 'DOI', 'Judul Artikel', 'Sumber', 'Status', 'Ukuran', 'Nama File']
-            st.dataframe(res_df[display_cols], height=280, use_container_width=True, hide_index=True)
+            has_folder = "Folder" in res_df.columns and (res_df["Folder"] != "-").any()
+            display_cols = (
+                ["No", "DOI", "Judul Artikel", "Folder", "Sumber", "Status", "Ukuran", "Nama File"]
+                if has_folder
+                else ["No", "DOI", "Judul Artikel", "Sumber", "Status", "Ukuran", "Nama File"]
+            )
+            display_cols = [c for c in display_cols if c in res_df.columns]
+            st.dataframe(
+                res_df[display_cols],
+                column_config=TABLE_COLUMN_CONFIG,
+                height=280,
+                use_container_width=True,
+                hide_index=True,
+            )
 
             col_a1, col_a2 = st.columns(2)
             with col_a1:
-                # Unduh ZIP seluruh file PDF yang berhasil
-                downloaded_files = [r['Path'] for r in current_job.results if r.get('Path') and os.path.exists(r['Path'])]
-                if downloaded_files:
-                    zip_buf = io.BytesIO()
-                    with zipfile.ZipFile(zip_buf, 'w', zipfile.ZIP_DEFLATED) as zf:
-                        for pdf_file in downloaded_files:
-                            zf.write(pdf_file, arcname=os.path.basename(pdf_file))
-                    zip_buf.seek(0)
+                downloaded_keys = tuple(
+                    (r["Path"], os.path.getmtime(r["Path"]))
+                    for r in current_job.results
+                    if r.get("Path") and os.path.exists(r["Path"])
+                )
+                if downloaded_keys and not current_job.is_running:
+                    zip_bytes = build_articles_zip_cached(downloaded_keys, current_job.output_dir)
                     st.download_button(
-                        label=f"Unduh {len(downloaded_files)} Artikel PDF (.zip)",
-                        data=zip_buf,
+                        label=f"Unduh {len(downloaded_keys)} Artikel PDF (.zip)",
+                        data=zip_bytes,
                         file_name=f"{current_job.clean_folder_name}.zip",
                         mime="application/zip",
                         type="primary",
                         use_container_width=True,
-                        key="btn_download_zip_articles"
+                        key="btn_download_zip_articles",
+                    )
+                elif downloaded_keys:
+                    st.button(
+                        f"Menyiapkan Arsip ZIP ({len(downloaded_keys)} PDF)...",
+                        disabled=True,
+                        use_container_width=True,
+                        key="btn_download_zip_wait",
                     )
             with col_a2:
                 if st.button("Buka Folder Artikel", key="btn_open_article_dir", use_container_width=True):
@@ -1227,15 +1544,18 @@ def render_downloader_tab() -> None:
 
 def render_footer() -> None:
     """Menampilkan footer copyright aplikasi dengan tautan repositori."""
-    st.markdown("""
+    st.markdown(
+        """
     <div class="footer-box">
         Ikhlas Beramal by <a href="https://github.com/ilyasbp/scraper_publikasi_dosen" target="_blank" rel="noopener noreferrer">@ilyasbp</a>
     </div>
-    """, unsafe_allow_html=True)
+    """,
+        unsafe_allow_html=True,
+    )
 
 
 # ==============================================================================
-# 5. TITIK MASUK UTAMA APLIKASI
+# 6. TITIK MASUK UTAMA APLIKASI
 # ==============================================================================
 
 def main() -> None:
@@ -1247,7 +1567,7 @@ def main() -> None:
     tab_scraper, tab_analytics, tab_downloader = st.tabs([
         "Publikasi",
         "Analisis",
-        "Unduh Artikel"
+        "Unduh Artikel",
     ])
 
     with tab_scraper:

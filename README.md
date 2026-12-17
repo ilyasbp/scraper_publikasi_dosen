@@ -11,6 +11,7 @@ Aplikasi web berbasis **Streamlit** dan **Selenium** untuk ekstraksi data publik
 1. **Ekstraksi Data Publikasi Google Scholar:**
    - Input Author ID atau URL profil Google Scholar.
    - **Batch ID Scraping**: Mendukung banyak ID profil sekaligus.
+   - **Mode Tampilan Cerdas (Smart Background)**: Browser Chrome otomatis berjalan di latar belakang (*minimized*) sehingga tidak mengganggu layar kerja, dan hanya muncul ke baris depan (*foreground*) jika Google meminta verifikasi robot (CAPTCHA). Begitu verifikasi selesai, browser otomatis kembali ke latar belakang.
    - Penentuan rentang tahun publikasi dan sitasi.
    - Ekstraksi DOI otomatis dengan verifikasi kemiripan Crossref API (95%).
    - Struktur berkas Excel terstandarisasi dengan nama profil rapi (*Title Case*) dan tautan DOI lengkap (`https://doi.org/...`).
@@ -37,6 +38,7 @@ Aplikasi web berbasis **Streamlit** dan **Selenium** untuk ekstraksi data publik
 5. **Format Penyimpanan Excel:**
    - Berkas otomatis tersimpan di folder `hasil_scraping/` dalam format `.xlsx`.
    - Penamaan berkas otomatis menggunakan huruf kecil berdasarkan nama author dan rentang tahun (contoh: `budi_2023_2026.xlsx`).
+   - **Hyperlink Otomatis**: Kolom `Judul Publikasi` otomatis disisipkan hyperlink aktif yang mengarah langsung ke `Link Artikel` (serta kolom `DOI`), sehingga artikel dapat dibuka langsung dengan mengeklik judulnya di Excel.
    - Struktur kolom:
      `No` | `Profil Dosen` | `Judul Publikasi` | `Penulis (Authors)` | `Status Penulis` | `Nama Jurnal / Prosiding` | `Publisher` | `Jenis Jurnal` | `Terindeks` | `Kategori Publikasi` | `Tanggal Terbit` | `Tahun` | `Vol/No/Hal` | `Sitasi [Tahun]...` | `Total Sitasi Periode` | `Total Sitasi (All)` | `Link Artikel` | `DOI`
 
