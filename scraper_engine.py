@@ -134,6 +134,7 @@ _RE_SINTA_PUNCT = re.compile(r"[\d,\.:-]")
 _RE_SINTA_SCORE = re.compile(r"S([1-6])", re.IGNORECASE)
 _RE_SINTA_SCORE_FALLBACK = re.compile(r"\b(S[1-6])\b")
 _RE_CIT_YEAR = re.compile(r"cit_year=(\d{4})")
+_RE_CITES_ID = re.compile(r"[?&]cites=([0-9,]+)")
 _RE_END_YEAR = re.compile(r"(\d{4})$")
 _RE_HYPERLINK_FORMULA = re.compile(r'=HYPERLINK\([^,]+,\s*"([^"]+)"\)', re.IGNORECASE)
 _RE_SITASI_COL = re.compile(r"^Sitasi\s+(\d{4})$")
@@ -252,7 +253,7 @@ def order_publication_columns(
             key=lambda c: int(_RE_SITASI_COL.match(str(c)).group(1)),  # type: ignore[union-attr]
         )
         desired.extend(sitasi_cols)
-    desired.extend(["Total Sitasi Periode", "Total Sitasi (All)", "Link Artikel", "DOI"])
+    desired.extend(["Total Sitasi Periode", "Total Sitasi (All)", "Link Bukti Sitasi", "Link Artikel", "DOI"])
 
     excluded = exclude_cols or set()
     desired_set = set(desired)
@@ -295,6 +296,7 @@ def apply_hyperlinks_to_sheet(ws: Any) -> None:
 
     title_col_idx = col_map.get("Judul Publikasi") or col_map.get("Judul") or col_map.get("Judul Artikel")
     link_col_idx = col_map.get("Link Artikel") or col_map.get("Link") or col_map.get("URL")
+    cite_proof_col_idx = col_map.get("Link Bukti Sitasi")
     doi_col_idx = col_map.get("DOI") or col_map.get("doi")
 
     link_font = Font(color="0563C1", underline="single")
@@ -313,6 +315,13 @@ def apply_hyperlinks_to_sheet(ws: Any) -> None:
                 if link_url and link_url.startswith("http"):
                     link_cell.hyperlink = link_url
                     link_cell.font = link_font
+
+            if cite_proof_col_idx:
+                cite_cell = ws.cell(row=row_idx, column=cite_proof_col_idx)
+                cite_url = _normalize_excel_url(cite_cell.value)
+                if cite_url and cite_url.startswith("http"):
+                    cite_cell.hyperlink = cite_url
+                    cite_cell.font = link_font
 
             doi_url: Optional[str] = None
             if doi_col_idx:
@@ -740,6 +749,67 @@ def standardize_author_name(name: str) -> str:
 
     result = " ".join(standardized_words).strip()
     return result or "-"
+
+
+_RE_LEADING_HONORIFIC = re.compile(
+    r"^(?:prof|dr|drs|dra|ir|k\.?h|hj|h|drg|ns|apt|tgk|ust|rm|mr|mrs|ms)\.?\s+",
+    re.IGNORECASE,
+)
+_RE_TRAILING_DEGREE_TOKEN = re.compile(
+    r"(?:^|\s)(?:"
+    r"[smdb]\.[a-z]{1,5}(?:\.[a-z]{1,4})*|"
+    r"ph\.?d\.?|ed\.?d\.?|sp\.?[a-z]{1,4}|"
+    r"m\.?(?:pd|akt|ak|kom|si|sc|eng|ag|kes|kep|kn|th|hum|psi|sos|fil|farm|med|arch|ba|pa|tr)\.?|"
+    r"s\.?(?:pd|ak|akt|kom|si|sc|ag|kes|kep|psi|sos|hum|th|fil|farm|ked|gz|tp|pt|pi|ik|hut|st|tr)\.?|"
+    r"se|mm|sh|mh|mt|st|ma|ms|msc|med|meng|mba|mpa|mph|lc|ak|akt|ca|cpa|bkp|cpma|cfa|apt|ns"
+    r")\.?$",
+    re.IGNORECASE,
+)
+
+
+def clean_author_name_for_search(raw_name: str) -> str:
+    """
+    Membersihkan nama dosen dari gelar depan (Prof., Dr., H., Ir., dsb.),
+    gelar belakang (, M.AKT, , M.Pd, S.Pd.I., Ph.D., dsb.), dan baris baru/spasi ganda
+    agar optimal untuk pencarian profil di Google Scholar.
+    """
+    if not raw_name:
+        return ""
+    s = _RE_BIDI.sub("", str(raw_name))
+    # Rapikan baris baru (sering muncul dari sel Excel yang di-wrap) & spasi sebelum koma
+    s = _RE_MULTI_SPACE.sub(" ", s).strip()
+    s = re.sub(r"\s+,", ",", s)
+
+    # Hapus gelar belakang setelah koma pertama (pola standar penulisan nama dosen Indonesia)
+    if "," in s:
+        before_comma, after_comma = s.split(",", 1)
+        after_clean = after_comma.strip()
+        # Pastikan bagian setelah koma memang gelar (mengandung titik, huruf kapital pendek, atau akhiran gelar)
+        after_tokens = [t.strip(".,; ") for t in re.split(r"[\s,]+", after_clean) if t.strip(".,; ")]
+        looks_like_degree = (
+            not after_tokens
+            or "." in after_clean
+            or all(len(t) <= 5 for t in after_tokens)
+            or bool(_RE_TRAILING_DEGREE_TOKEN.search(after_clean))
+        )
+        if before_comma.strip() and looks_like_degree:
+            s = before_comma.strip()
+
+    # Hapus gelar depan berulang (misal: "Prof. Dr. H. ...")
+    while True:
+        new_s = _RE_LEADING_HONORIFIC.sub("", s, count=1).strip()
+        if new_s == s or not new_s:
+            break
+        s = new_s
+
+    # Hapus gelar belakang tanpa koma berulang (misal: "Hilya Tsabita M.Pd")
+    while True:
+        new_s = _RE_TRAILING_DEGREE_TOKEN.sub("", s).strip(" ,.;-")
+        if new_s == s or len(new_s) < 3:
+            break
+        s = new_s
+
+    return _RE_MULTI_SPACE.sub(" ", s).strip(" ,.;-")
 
 
 def clean_doi(doi_str: str) -> str:
@@ -1351,6 +1421,30 @@ def classify_publication_category(row: Dict[str, Any]) -> str:
 # 5. MESIN SCRAPER UTAMA (SELENIUM CORE)
 # ==============================================================================
 
+def extract_cites_id(href: str = "", soup: Any = None) -> str:
+    """Mengekstrak parameter cluster ID sitasi ('cites=...') dari tautan atau halaman detail Google Scholar."""
+    if href:
+        m = _RE_CITES_ID.search(href)
+        if m:
+            return m.group(1)
+    if soup is not None:
+        for a_tag in soup.find_all("a", href=True):
+            m = _RE_CITES_ID.search(a_tag["href"])
+            if m:
+                return m.group(1)
+    return ""
+
+
+def build_citation_proof_url(cites_id: str, start_year: int, end_year: int) -> str:
+    """Menyusun URL bukti sitasi Google Scholar sesuai rentang tahun (as_ylo - as_yhi)."""
+    if not cites_id:
+        return "-"
+    return (
+        f"https://scholar.google.com/scholar?hl=id&as_sdt=2005"
+        f"&cites={cites_id}&scipsc=&as_ylo={int(start_year)}&as_yhi={int(end_year)}"
+    )
+
+
 def _parse_profile_rows_html(html_text: str) -> List[Dict[str, Any]]:
     """Mengekstrak daftar publikasi dari HTML tabel profil Google Scholar dengan BeautifulSoup (sangat cepat)."""
     soup = BeautifulSoup(html_text, "html.parser")
@@ -1374,12 +1468,15 @@ def _parse_profile_rows_html(html_text: str) -> List[Dict[str, Any]]:
         cites_elem = r.select_one("a.gsc_a_ac")
         cites_text = cites_elem.get_text(strip=True) if cites_elem else ""
         total_cites = int(cites_text) if cites_text.isdigit() else 0
+        cites_href = cites_elem.get("href", "") if cites_elem else ""
+        cites_id = extract_cites_id(cites_href)
 
         items.append({
             "title": title,
             "url": href,
             "year": pub_year,
             "total_cites": total_cites,
+            "cites_id": cites_id,
             "row_authors": row_authors,
             "row_venue": row_venue,
         })
@@ -1514,6 +1611,8 @@ class GoogleScholarScraper:
                 )
             if "DOI" not in existing_df.columns:
                 existing_df["DOI"] = "-"
+            if "Link Bukti Sitasi" not in existing_df.columns:
+                existing_df["Link Bukti Sitasi"] = "-"
 
             self.records = existing_df.to_dict("records")
             for r in self.records:
@@ -1594,6 +1693,7 @@ class GoogleScholarScraper:
         cites_per_year: Dict[int, int],
         fields_dict: Optional[Dict[str, str]] = None,
         doi: str = "-",
+        citation_proof_url: str = "-",
     ) -> Dict[str, Any]:
         """Menyusun dictionary baris metadata artikel secara konsisten."""
         author_status = determine_author_status(self.author_name, authors_str)
@@ -1654,6 +1754,7 @@ class GoogleScholarScraper:
 
         record["Total Sitasi Periode"] = total_range
         record["Total Sitasi (All)"] = total_cites
+        record["Link Bukti Sitasi"] = citation_proof_url
         record["Link Artikel"] = pub_url
         record["DOI"] = doi
         return record
@@ -1798,6 +1899,7 @@ class GoogleScholarScraper:
 
                 title = item["title"]
                 total_cites = item["total_cites"]
+                cites_id = item.get("cites_id", "")
                 pub_year = item["year"]
                 pub_url = item["url"]
                 authors_str = item["row_authors"] or "-"
@@ -1897,6 +1999,10 @@ class GoogleScholarScraper:
                             if y in cites_per_year:
                                 cites_per_year[y] = nonzero.get(y, 0)
 
+                    if not cites_id and total_cites > 0:
+                        cites_id = extract_cites_id(soup=soup)
+                    citation_proof_url = build_citation_proof_url(cites_id, self.start_year, self.end_year)
+
                     doi_val = extract_doi(
                         fields_dict=fields_dict,
                         soup=soup,
@@ -1917,6 +2023,7 @@ class GoogleScholarScraper:
                         cites_per_year=cites_per_year,
                         fields_dict=fields_dict,
                         doi=doi_val,
+                        citation_proof_url=citation_proof_url,
                     )
                     self.records.append(record)
                     self.processed_titles.add(title.strip().lower())
@@ -1951,6 +2058,7 @@ class GoogleScholarScraper:
                         cites_per_year=cites_per_year,
                         fields_dict=None,
                         doi=fallback_doi,
+                        citation_proof_url=build_citation_proof_url(cites_id, self.start_year, self.end_year),
                     )
                     self.records.append(fallback_record)
                     self.processed_titles.add(title.strip().lower())
@@ -2223,3 +2331,303 @@ class ScrapingJob:
             self.thread.join(timeout=timeout)
             if not self.thread.is_alive():
                 self.is_running = False
+
+
+# ==============================================================================
+# 7. PENCARI ID GOOGLE SCHOLAR BERDASARKAN NAMA (AUTHOR SEARCH JOB)
+# ==============================================================================
+
+_RE_CITED_BY = re.compile(r"(\d+)")
+
+
+def _parse_author_search_html(html_text: str) -> List[Dict[str, Any]]:
+    """Mengekstrak daftar kandidat profil dari halaman pencarian author Google Scholar."""
+    soup = BeautifulSoup(html_text, "html.parser")
+    results: List[Dict[str, Any]] = []
+    for card in soup.select("div.gsc_1usr"):
+        link = card.select_one("h3.gs_ai_name a")
+        if not link:
+            continue
+        href = link.get("href") or ""
+        m = _RE_AUTHOR_ID.search(href)
+        if not m:
+            continue
+        aid = m.group(1)
+        name = link.get_text(strip=True)
+        aff_el = card.select_one("div.gs_ai_aff")
+        eml_el = card.select_one("div.gs_ai_eml")
+        cby_el = card.select_one("div.gs_ai_cby")
+
+        cited_by = 0
+        if cby_el:
+            mc = _RE_CITED_BY.search(cby_el.get_text())
+            if mc:
+                cited_by = int(mc.group(1))
+
+        results.append({
+            "author_id": aid,
+            "name": name,
+            "affiliation": aff_el.get_text(strip=True) if aff_el else "-",
+            "email": eml_el.get_text(strip=True) if eml_el else "",
+            "cited_by": cited_by,
+            "profile_url": f"https://scholar.google.com/citations?user={aid}&hl=en",
+        })
+    return results
+
+
+def _score_author_candidate(clean_name: str, affiliation_hint: str, cand: Dict[str, Any]) -> Tuple[float, bool]:
+    """Menghitung skor kecocokan kandidat profil (0.0 - 1.5) dan apakah afiliasi cocok."""
+    cand_clean = clean_author_name_for_search(cand.get("name", ""))
+    name_sim = calculate_title_similarity(clean_name, cand_clean)
+
+    # Bonus jika seluruh token nama target ada di nama kandidat
+    target_tokens = set(normalize_title_for_matching(clean_name).split())
+    cand_tokens = set(normalize_title_for_matching(cand_clean).split())
+    if target_tokens and target_tokens.issubset(cand_tokens):
+        name_sim = max(name_sim, 0.92)
+
+    aff_matched = False
+    aff_bonus = 0.0
+    if affiliation_hint:
+        hint_tokens = [w for w in normalize_title_for_matching(affiliation_hint).split() if len(w) >= 2]
+        cand_aff_text = normalize_title_for_matching(
+            f"{cand.get('affiliation', '')} {cand.get('email', '')}"
+        )
+        if hint_tokens and any(ht in cand_aff_text for ht in hint_tokens):
+            aff_matched = True
+            aff_bonus = 0.30
+
+    return round(name_sim + aff_bonus, 3), aff_matched
+
+
+class AuthorSearchJob:
+    """
+    Tugas latar belakang untuk mencari kandidat ID Google Scholar berdasarkan daftar nama dosen.
+    Menggunakan satu sesi Chrome bersama dengan dukungan penanganan CAPTCHA.
+    """
+
+    def __init__(
+        self,
+        entries: List[Dict[str, Any]],
+        default_affiliation: str = "",
+        browser_mode: str = "auto",
+        max_candidates: int = 3,
+        delay_sec: float = 1.5,
+    ):
+        self.entries = list(entries)
+        self.default_affiliation = default_affiliation.strip()
+        self.browser_mode = browser_mode
+        self.headless = browser_mode == "headless"
+        self.auto_minimize = browser_mode == "auto"
+        self.max_candidates = max(1, int(max_candidates))
+        self.delay_sec = max(0.6, float(delay_sec))
+
+        self.is_running = False
+        self.stop_requested = False
+        self.is_captcha = False
+        self.current_idx = 0
+        self.total_items = len(self.entries)
+        self.status = "Menunggu..."
+        self.logs: List[str] = []
+        self.candidates: List[Dict[str, Any]] = []
+        self.not_found: List[Dict[str, Any]] = []
+        self.driver: Optional[webdriver.Chrome] = None
+        self._driver_lock = threading.Lock()
+        self.thread: Optional[threading.Thread] = None
+
+    def add_log(self, msg: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.logs.append(f"[{ts}] {msg}")
+        if len(self.logs) > 200:
+            self.logs = self.logs[-200:]
+
+    def _interruptible_sleep(self, duration: float) -> bool:
+        end_time = time.monotonic() + duration
+        while True:
+            if self.stop_requested:
+                return False
+            rem = end_time - time.monotonic()
+            if rem <= 0:
+                return True
+            time.sleep(min(0.15, rem))
+
+    def _close_driver(self) -> None:
+        with self._driver_lock:
+            if self.driver is not None:
+                try:
+                    self.driver.quit()
+                except Exception:
+                    pass
+                self.driver = None
+
+    def _wait_captcha_if_needed(self) -> None:
+        if not self.driver:
+            return
+        cur_url = (self.driver.current_url or "").lower()
+        src = (self.driver.page_source or "").lower()
+        is_cap = (
+            "sorry/index" in cur_url
+            or "recaptcha" in cur_url
+            or ("recaptcha" in src and "google.com" in cur_url)
+        )
+        if not is_cap:
+            self.is_captcha = False
+            return
+
+        self.is_captcha = True
+        self.add_log("CAPTCHA terdeteksi saat mencari profil! Memunculkan jendela Chrome...")
+        self.status = "Menunggu verifikasi CAPTCHA di Chrome..."
+        show_browser_window(self.driver)
+
+        while not self.stop_requested:
+            if not self._interruptible_sleep(1.5):
+                break
+            cur_url = (self.driver.current_url or "").lower()
+            src = (self.driver.page_source or "").lower()
+            if "sorry/index" not in cur_url and not ("recaptcha" in src and "google.com/sorry" in cur_url):
+                self.is_captcha = False
+                self.add_log("CAPTCHA selesai! Melanjutkan pencarian ID Scholar...")
+                if self.auto_minimize and not self.headless:
+                    hide_browser_window(self.driver)
+                self._interruptible_sleep(0.8)
+                break
+
+    def _query_scholar(self, query: str) -> List[Dict[str, Any]]:
+        url = (
+            "https://scholar.google.com/citations?view_op=search_authors"
+            f"&hl=en&mauthors={requests.utils.quote(query)}"
+        )
+        self.driver.get(url)  # type: ignore[union-attr]
+        self._wait_captcha_if_needed()
+        if self.stop_requested:
+            return []
+        try:
+            WebDriverWait(self.driver, 4).until(
+                EC.presence_of_element_located((By.ID, "gsc_sa_ccl"))
+            )
+        except Exception:
+            pass
+        return _parse_author_search_html(self.driver.page_source)  # type: ignore[union-attr]
+
+    def _worker(self) -> None:
+        self.is_running = True
+        self.stop_requested = False
+        self.is_captcha = False
+        self.candidates = []
+        self.not_found = []
+        self.current_idx = 0
+
+        if not self.entries:
+            self.status = "Tidak ada nama dosen yang perlu dicari."
+            self.is_running = False
+            return
+
+        self.add_log(f"Memulai pencarian ID Google Scholar untuk {self.total_items} dosen...")
+        try:
+            with self._driver_lock:
+                self.driver = create_chrome_driver(
+                    headless=self.headless, auto_minimize=self.auto_minimize
+                )
+
+            for idx, entry in enumerate(self.entries, 1):
+                if self.stop_requested:
+                    self.add_log("Pencarian dihentikan oleh pengguna.")
+                    break
+
+                self.current_idx = idx
+                row_no = entry.get("row_no", idx)
+                raw_name = entry.get("raw_name", "")
+                clean_name = entry.get("clean_name") or clean_author_name_for_search(raw_name)
+                aff_hint = (entry.get("affiliation") or self.default_affiliation).strip()
+
+                self.status = f"Mencari ({idx}/{self.total_items}): {clean_name}..."
+                if not clean_name:
+                    self.not_found.append({"No Baris": row_no, "Nama di Template": raw_name, "Nama Bersih": "-"})
+                    continue
+
+                self.add_log(
+                    f"[{idx}/{self.total_items}] Mencari '{clean_name}'"
+                    + (f" (afiliasi: {aff_hint})" if aff_hint else "")
+                    + "..."
+                )
+
+                found_cands: List[Dict[str, Any]] = []
+                try:
+                    if aff_hint:
+                        found_cands = self._query_scholar(f"{clean_name} {aff_hint}")
+                    if not found_cands and not self.stop_requested:
+                        if aff_hint:
+                            self._interruptible_sleep(0.8)
+                        found_cands = self._query_scholar(clean_name)
+                except Exception as err:
+                    self.add_log(f"Gagal mencari '{clean_name}': {err}")
+
+                if self.stop_requested:
+                    break
+
+                if not found_cands:
+                    self.add_log(f"[{idx}/{self.total_items}] Tidak ditemukan profil untuk '{clean_name}'.")
+                    self.not_found.append({
+                        "No Baris": row_no,
+                        "Nama di Template": raw_name,
+                        "Nama Bersih": clean_name,
+                    })
+                else:
+                    scored = []
+                    for c in found_cands:
+                        score, aff_ok = _score_author_candidate(clean_name, aff_hint, c)
+                        scored.append((score, aff_ok, c))
+                    scored.sort(key=lambda x: (x[0], x[2]["cited_by"]), reverse=True)
+                    top_scored = scored[: self.max_candidates]
+
+                    for rank, (score, aff_ok, c) in enumerate(top_scored):
+                        # Centang otomatis hanya kandidat teratas jika kemiripan cukup kuat
+                        auto_pick = rank == 0 and (
+                            (score >= 0.75) or (aff_ok and score >= 0.65)
+                        )
+                        self.candidates.append({
+                            "Pilih": auto_pick,
+                            "No Baris": row_no,
+                            "Nama di Template": raw_name,
+                            "Nama di Scholar": c["name"],
+                            "Afiliasi": c["affiliation"] or "-",
+                            "Sitasi": c["cited_by"],
+                            "ID Scholar": c["author_id"],
+                            "Profil": c["profile_url"],
+                        })
+                    self.add_log(
+                        f"[{idx}/{self.total_items}] Ditemukan {len(top_scored)} kandidat untuk '{clean_name}' "
+                        f"(teratas: {top_scored[0][2]['name']} | {top_scored[0][2]['author_id']})."
+                    )
+
+                if idx < self.total_items and not self.stop_requested:
+                    self._interruptible_sleep(self.delay_sec)
+
+        except Exception as e:
+            self.add_log(f"Error pencarian ID Scholar: {e}")
+            self.status = f"Terjadi kesalahan: {e}"
+        finally:
+            self._close_driver()
+            self.is_running = False
+            self.is_captcha = False
+            matched_rows = len({c["No Baris"] for c in self.candidates})
+            if self.stop_requested:
+                self.status = f"Pencarian dihentikan. Kandidat ditemukan untuk {matched_rows}/{self.total_items} dosen."
+            else:
+                self.status = (
+                    f"Selesai! Kandidat ditemukan untuk {matched_rows}/{self.total_items} dosen. "
+                    f"Silakan centang profil yang sesuai."
+                )
+            self.add_log(self.status)
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        self.thread = threading.Thread(target=self._worker, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_requested = True
+        self.is_captcha = False
+        self.add_log("Permintaan stop pencarian diterima...")
+        self._close_driver()

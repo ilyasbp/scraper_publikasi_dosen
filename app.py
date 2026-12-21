@@ -26,6 +26,7 @@ from article_downloader import (
 )
 from batch_templates import (
     build_artikel_template,
+    build_completed_publikasi_template,
     build_publikasi_template,
     parse_artikel_template,
     parse_publikasi_template,
@@ -33,6 +34,7 @@ from batch_templates import (
 from scraper_engine import (
     OUTPUT_DIR,
     PUBLICATION_CATEGORIES,
+    AuthorSearchJob,
     ScrapingJob,
     apply_hyperlinks_to_sheet,
     classify_publication_category,
@@ -56,6 +58,11 @@ st.set_page_config(
 )
 
 TABLE_COLUMN_CONFIG = {
+    "Link Bukti Sitasi": st.column_config.LinkColumn(
+        "Link Bukti Sitasi",
+        help="Klik untuk membuka bukti sitasi sesuai rentang tahun di Google Scholar",
+        display_text="Bukti Sitasi",
+    ),
     "Link Artikel": st.column_config.LinkColumn(
         "Link Artikel",
         help="Klik untuk membuka artikel di Google Scholar",
@@ -357,6 +364,9 @@ def init_session_state() -> None:
         "dl_item_meta": {},
         "dl_subfolder_name": "",
         "scraper_template_rows": [],
+        "scraper_template_sig": None,
+        "search_job": None,
+        "search_was_running": False,
     }
     for key, default_val in defaults.items():
         if key not in st.session_state:
@@ -548,11 +558,17 @@ def _render_manual_author_inputs(is_running: bool) -> List[str]:
 
 
 def _render_template_author_inputs(is_running: bool) -> List[str]:
-    """Merender unduh template, unggah berkas isian, dan pratinjau validasi daftar dosen."""
+    """Merender unduh template, unggah berkas isian, pencarian ID otomatis via nama, dan verifikasi centang."""
+    search_job: Optional[AuthorSearchJob] = st.session_state.get("search_job")
+    is_searching = bool(search_job and search_job.is_running and not search_job.stop_requested)
+    controls_disabled = is_running or is_searching
+
     col_info, col_tpl = st.columns([3, 1.2])
     with col_info:
         st.markdown('<span class="field-label">Unggah Daftar Dosen (Bulk)</span>', unsafe_allow_html=True)
-        st.caption("Unduh template, isi satu dosen per baris, lalu unggah kembali berkasnya (.xlsx / .csv).")
+        st.caption(
+            "Unduh template, isi ID Scholar atau cukup Nama Dosen saja (boleh lengkap dengan gelar), lalu unggah (.xlsx / .csv)."
+        )
     with col_tpl:
         st.download_button(
             "Unduh Template",
@@ -566,21 +582,31 @@ def _render_template_author_inputs(is_running: bool) -> List[str]:
     uploaded = st.file_uploader(
         "Unggah berkas daftar dosen",
         type=["xlsx", "xls", "csv"],
-        disabled=is_running,
+        disabled=controls_disabled,
         key="scraper_template_upload",
         label_visibility="collapsed",
     )
     if uploaded is not None:
-        try:
-            st.session_state.scraper_template_rows = parse_publikasi_template_cached(
-                uploaded.getvalue(), uploaded.name
-            )
-        except Exception as ex:
-            st.error(f"Gagal membaca berkas `{uploaded.name}`: {ex}")
-            st.session_state.scraper_template_rows = []
+        file_bytes = uploaded.getvalue()
+        sig = (uploaded.name, len(file_bytes))
+        if st.session_state.get("scraper_template_sig") != sig:
+            try:
+                st.session_state.scraper_template_rows = parse_publikasi_template_cached(
+                    file_bytes, uploaded.name
+                )
+            except Exception as ex:
+                st.error(f"Gagal membaca berkas `{uploaded.name}`: {ex}")
+                st.session_state.scraper_template_rows = []
+            st.session_state.scraper_template_sig = sig
+            # Reset hasil pencarian ID sebelumnya saat berkas baru diunggah
+            st.session_state.search_job = None
+            st.session_state.search_was_running = False
+            search_job = None
+            is_searching = False
+
         if not st.session_state.scraper_template_rows:
             st.warning(
-                "Tidak ditemukan kolom/isi 'ID / URL Google Scholar' pada berkas. "
+                "Tidak ditemukan kolom Nama Dosen maupun ID / URL Google Scholar pada berkas. "
                 "Pastikan menggunakan template yang disediakan."
             )
 
@@ -589,26 +615,196 @@ def _render_template_author_inputs(is_running: bool) -> List[str]:
         return []
 
     valid_ids = [r["ID Scholar"] for r in rows if r["Status"] == "Valid"]
+    need_search_rows = [r for r in rows if r["Status"] == "Perlu Cari ID"]
     n_dup = sum(1 for r in rows if r["Status"] == "Duplikat")
     n_bad = sum(1 for r in rows if r["Status"] == "Format Tidak Dikenali")
 
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Dosen Valid", len(valid_ids))
-    m2.metric("Duplikat (Dilewati)", n_dup)
-    m3.metric("Format Tidak Dikenali", n_bad)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Siap (Ada ID)", len(valid_ids))
+    m2.metric("Perlu Cari ID", len(need_search_rows))
+    m3.metric("Duplikat", n_dup)
+    m4.metric("Tidak Dikenali", n_bad)
 
     st.dataframe(
         pd.DataFrame(rows),
         use_container_width=True,
         hide_index=True,
-        height=min(38 + 35 * len(rows), 260),
+        height=min(38 + 35 * len(rows), 240),
         column_config={
-            "Status": st.column_config.TextColumn("Status", help="Hanya baris berstatus Valid yang akan diproses."),
+            "Nama Bersih": st.column_config.TextColumn(
+                "Nama Bersih", help="Nama hasil pembersihan gelar yang dipakai untuk pencarian Google Scholar."
+            ),
+            "Status": st.column_config.TextColumn(
+                "Status", help="Valid = siap scrape; Perlu Cari ID = cari profil otomatis via nama."
+            ),
         },
     )
+
+    checked_ids: List[str] = []
+
+    # Bagian Pencarian ID Google Scholar Berdasarkan Nama (jika ada baris tanpa ID)
+    if need_search_rows:
+        st.markdown("<div style='height: 0.35rem;'></div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.markdown(
+                '<span class="field-label">Pencarian ID Scholar Berdasarkan Nama</span>',
+                unsafe_allow_html=True,
+            )
+            col_aff, col_btn = st.columns([2.2, 1.3])
+            with col_aff:
+                aff_filter = st.text_input(
+                    "Filter Afiliasi / Kampus (Opsional)",
+                    placeholder="Contoh: IAIN Kediri, UIN, UNESA (memprioritaskan kandidat sekampus)",
+                    disabled=controls_disabled,
+                    key="search_aff_filter",
+                    label_visibility="collapsed",
+                )
+            with col_btn:
+                if not is_searching:
+                    if st.button(
+                        f"Cari ID Scholar ({len(need_search_rows)} Dosen)",
+                        type="secondary",
+                        use_container_width=True,
+                        disabled=is_running,
+                        key="btn_start_author_search",
+                    ):
+                        entries = [
+                            {
+                                "row_no": r["No"],
+                                "raw_name": r["Nama Dosen"],
+                                "clean_name": r["Nama Bersih"],
+                                "affiliation": "" if r.get("Afiliasi") in ("-", None) else str(r["Afiliasi"]),
+                            }
+                            for r in need_search_rows
+                        ]
+                        new_search = AuthorSearchJob(
+                            entries=entries,
+                            default_affiliation=aff_filter,
+                            browser_mode="auto",
+                            max_candidates=3,
+                            delay_sec=1.5,
+                        )
+                        st.session_state.search_job = new_search
+                        st.session_state.search_was_running = True
+                        new_search.start()
+                        st.rerun()
+                else:
+                    if st.button(
+                        "Hentikan Pencarian ID",
+                        type="secondary",
+                        use_container_width=True,
+                        key="btn_stop_author_search",
+                    ):
+                        if search_job:
+                            search_job.stop()
+                            st.session_state.search_was_running = False
+                            st.rerun()
+
+            if search_job:
+                @st.fragment(run_every="1s" if is_searching else None)
+                def render_search_monitor() -> None:
+                    cur_s: Optional[AuthorSearchJob] = st.session_state.get("search_job")
+                    if not cur_s:
+                        return
+                    if st.session_state.get("search_was_running", False) and (
+                        not cur_s.is_running or cur_s.stop_requested
+                    ):
+                        st.session_state.search_was_running = False
+                        st.rerun(scope="app")
+
+                    if cur_s.is_captcha:
+                        render_captcha_alert(
+                            "Verifikasi Robot (CAPTCHA) Terdeteksi Saat Mencari Profil",
+                            "Selesaikan verifikasi CAPTCHA di jendela Google Chrome agar pencarian ID otomatis berlanjut.",
+                        )
+
+                    if cur_s.is_running and not cur_s.stop_requested:
+                        pct = min(1.0, max(0.0, cur_s.current_idx / max(1, cur_s.total_items)))
+                        st.progress(pct, text=f"{int(pct * 100)}% ({cur_s.current_idx}/{cur_s.total_items}) — {cur_s.status}")
+                    else:
+                        st.caption(cur_s.status)
+
+                    render_log_console(
+                        cur_s.logs,
+                        title="Log Pencarian ID Scholar",
+                        expanded=bool(cur_s.is_running and not cur_s.stop_requested),
+                        height=120,
+                    )
+
+                render_search_monitor()
+
+                if not is_searching and search_job.candidates:
+                    st.markdown("**Verifikasi & Centang Profil yang Sesuai:**")
+                    cand_df = pd.DataFrame(search_job.candidates)
+                    edited_df = st.data_editor(
+                        cand_df,
+                        use_container_width=True,
+                        hide_index=True,
+                        height=min(38 + 35 * len(cand_df), 320),
+                        disabled=[
+                            "No Baris",
+                            "Nama di Template",
+                            "Nama di Scholar",
+                            "Afiliasi",
+                            "Sitasi",
+                            "ID Scholar",
+                            "Profil",
+                        ],
+                        column_config={
+                            "Pilih": st.column_config.CheckboxColumn("Pilih", help="Centang profil yang benar"),
+                            "No Baris": st.column_config.NumberColumn("Baris", width="small"),
+                            "Sitasi": st.column_config.NumberColumn("Sitasi", width="small"),
+                            "Profil": st.column_config.LinkColumn(
+                                "Profil", help="Buka profil Google Scholar di tab baru", display_text="Buka Profil"
+                            ),
+                        },
+                        key=f"author_search_editor_{id(search_job)}",
+                    )
+
+                    picked_df = edited_df[edited_df["Pilih"] == True]  # noqa: E712
+                    resolved_by_row: Dict[int, Dict[str, Any]] = {}
+                    for _, pr in picked_df.iterrows():
+                        aid = str(pr["ID Scholar"]).strip()
+                        rno = int(pr["No Baris"])
+                        if aid and aid not in checked_ids:
+                            checked_ids.append(aid)
+                        if rno not in resolved_by_row and aid:
+                            resolved_by_row[rno] = {
+                                "ID Scholar": aid,
+                                "Afiliasi": str(pr.get("Afiliasi", "")),
+                            }
+
+                    col_sum, col_dl_done = st.columns([2.2, 1.5])
+                    with col_sum:
+                        st.caption(
+                            f"Tercentang: **{len(checked_ids)} ID Scholar** dari hasil pencarian. "
+                            f"Anda bisa langsung klik **Mulai Scraping** di bawah, atau simpan template lengkapnya."
+                        )
+                    with col_dl_done:
+                        completed_bytes = build_completed_publikasi_template(rows, resolved_by_row)
+                        st.download_button(
+                            "Unduh Template Lengkap (.xlsx)",
+                            data=completed_bytes,
+                            file_name="template_daftar_dosen_lengkap.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True,
+                            key="btn_dl_completed_template",
+                            help="Unduh ulang template Excel yang sudah terisi otomatis dengan ID Scholar pilihan Anda.",
+                        )
+
+                if not is_searching and search_job.not_found:
+                    with st.expander(f"Tidak Ditemukan di Google Scholar ({len(search_job.not_found)} Nama)", expanded=False):
+                        st.dataframe(pd.DataFrame(search_job.not_found), use_container_width=True, hide_index=True)
+
+    # Gabungkan ID yang sudah ada di template + ID yang baru dicentang (unik berurutan)
+    combined_ids: List[str] = []
+    for aid in valid_ids + checked_ids:
+        if aid and aid not in combined_ids:
+            combined_ids.append(aid)
+
     if n_bad:
-        st.caption("Baris berstatus 'Format Tidak Dikenali' tidak akan diproses. Periksa kembali ID/URL pada berkas.")
-    return valid_ids
+        st.caption("Baris berstatus 'Format Tidak Dikenali' tidak akan diproses. Periksa kembali berkas Anda.")
+    return combined_ids
 
 
 def render_scraper_tab() -> None:
@@ -689,9 +885,20 @@ def render_scraper_tab() -> None:
 
         st.markdown("<div style='height: 0.35rem;'></div>", unsafe_allow_html=True)
 
+        search_active = bool(
+            st.session_state.get("search_job")
+            and st.session_state.search_job.is_running
+            and not st.session_state.search_job.stop_requested
+        )
+
         if not is_running:
             btn_label = f"Mulai Scraping Batch ({len(gathered_ids)} Dosen)" if len(gathered_ids) > 1 else "Mulai Scraping"
-            if st.button(btn_label, type="primary", use_container_width=True, disabled=not gathered_ids):
+            if st.button(
+                btn_label,
+                type="primary",
+                use_container_width=True,
+                disabled=(not gathered_ids) or search_active,
+            ):
                 if start_year > end_year:
                     st.error("Tahun mulai tidak boleh lebih besar dari tahun akhir.")
                 else:

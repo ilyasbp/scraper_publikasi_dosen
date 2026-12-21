@@ -16,7 +16,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.worksheet.worksheet import Worksheet
 
 from article_downloader import extract_raw_doi, sanitize_filename
-from scraper_engine import extract_author_id
+from scraper_engine import clean_author_name_for_search, extract_author_id
 
 _HEADER_FILL = PatternFill(start_color="065F46", end_color="065F46", fill_type="solid")
 _EXAMPLE_FILL = PatternFill(start_color="ECFDF5", end_color="ECFDF5", fill_type="solid")
@@ -34,6 +34,9 @@ PUBLIKASI_ID_ALIASES = (
     "linkprofil", "profilscholar", "link",
 )
 PUBLIKASI_NAME_ALIASES = ("namadosen", "nama", "dosen", "namalengkap", "author", "name")
+PUBLIKASI_AFF_ALIASES = (
+    "afiliasikampus", "afiliasi", "kampus", "institusi", "universitas", "instansi", "affiliation"
+)
 
 ARTIKEL_DOI_ALIASES = ("doi", "nomordoi", "linkdoi", "urldoi", "doiartikel")
 ARTIKEL_FOLDER_ALIASES = ("folderkategori", "folder", "kategori", "subfolder", "kelompok", "category")
@@ -89,28 +92,71 @@ def build_publikasi_template() -> bytes:
     ws.title = "Daftar Dosen"
     _write_data_sheet(
         ws,
-        headers=["No", "Nama Dosen (Opsional)", "ID / URL Google Scholar"],
+        headers=["No", "Nama Dosen", "ID / URL Google Scholar (Opsional)", "Afiliasi / Kampus (Opsional)"],
         examples=[
-            [1, "Contoh Dosen Pertama", "K_X8HzoAAAAJ"],
-            [2, "Contoh Dosen Kedua", "https://scholar.google.com/citations?user=K_X8HzoAAAAJ&hl=en"],
+            [1, "Contoh Dosen Dengan ID", "K_X8HzoAAAAJ", ""],
+            [2, "Novie Astuti Setianingsih, M.AKT", "", "IAIN Kediri"],
+            [3, "Hilya Tsabita, M.Pd", "", "IAIN Kediri"],
         ],
-        widths=[6, 34, 70],
+        widths=[6, 36, 56, 28],
     )
     _write_guide_sheet(
         wb.create_sheet("Petunjuk"),
         "Petunjuk Pengisian Template Daftar Dosen",
         [
             "1. Isi satu dosen per baris pada sheet 'Daftar Dosen'. Baris contoh berwarna hijau muda boleh ditimpa atau dihapus.",
-            "2. Kolom 'ID / URL Google Scholar' WAJIB diisi. Boleh berupa ID (contoh: K_X8HzoAAAAJ) atau URL profil lengkap.",
-            "3. Cara mendapatkan ID: buka profil Google Scholar dosen, salin URL dari address bar. "
-            "ID adalah teks setelah 'user=' (12 karakter).",
-            "4. Kolom 'Nama Dosen' bersifat opsional, hanya sebagai penanda di tabel pratinjau. "
-            "Nama asli tetap dibaca otomatis dari profil Google Scholar.",
+            "2. Jika sudah memiliki ID atau URL profil Google Scholar, isi pada kolom 'ID / URL Google Scholar'.",
+            "3. Jika BELUM punya ID Scholar, cukup isi 'Nama Dosen' (boleh lengkap dengan gelar seperti M.Pd, M.AKT, Dr., dsb.) "
+            "dan kosongkan kolom ID. Aplikasi akan membersihkan gelar otomatis dan mencarikan kandidat ID untuk Anda centang.",
+            "4. Kolom 'Afiliasi / Kampus' opsional, sangat membantu menyaring kandidat jika ada nama dosen yang sama di kampus lain.",
             "5. Rentang tahun, jeda scraping, dan mode browser diatur di aplikasi dan berlaku untuk semua dosen.",
-            "6. Baris dengan ID kosong akan dilewati, ID ganda hanya diproses satu kali.",
-            "7. Simpan berkas (.xlsx atau .csv), lalu unggah kembali pada tab Publikasi > mode 'Unggah Template'.",
+            "6. Setelah selesai mencentang kandidat ID, Anda dapat mengunduh kembali template Excel yang sudah lengkap terisi ID-nya.",
+            "7. Simpan berkas (.xlsx atau .csv), lalu unggah kembali pada tab Publikasi > mode 'Unggah Template (Bulk)'.",
         ],
     )
+    return _workbook_to_bytes(wb)
+
+
+def build_completed_publikasi_template(
+    template_rows: Sequence[Dict[str, Any]],
+    resolved_by_row: Dict[int, Dict[str, Any]],
+) -> bytes:
+    """
+    Menghasilkan berkas Excel template daftar dosen yang sudah dilengkapi dengan ID Scholar
+    dan Afiliasi dari hasil pencarian yang dicentang pengguna.
+    """
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Daftar Dosen"
+    headers = ["No", "Nama Dosen", "ID / URL Google Scholar", "Afiliasi / Kampus"]
+    widths = [6, 36, 28, 36]
+    ws.append(headers)
+    for col_idx, width in enumerate(widths, 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = _HEADER_FILL
+        cell.font = _HEADER_FONT
+        cell.alignment = Alignment(vertical="center")
+        ws.column_dimensions[cell.column_letter].width = width
+    ws.row_dimensions[1].height = 22
+
+    for idx, row in enumerate(template_rows, 1):
+        row_no = row.get("No", idx)
+        name = row.get("Nama Dosen", "")
+        name_val = "" if name in ("-", None) else str(name)
+        aid = row.get("ID Scholar", "")
+        aid_val = "" if aid in ("-", None) else str(aid)
+        aff = row.get("Afiliasi", "")
+        aff_val = "" if aff in ("-", None) else str(aff)
+
+        if not aid_val and row_no in resolved_by_row:
+            picked = resolved_by_row[row_no]
+            aid_val = str(picked.get("ID Scholar") or "")
+            if not aff_val and picked.get("Afiliasi") not in ("-", "", None):
+                aff_val = str(picked["Afiliasi"])
+
+        ws.append([idx, name_val, aid_val, aff_val])
+
+    ws.freeze_panes = "A2"
     return _workbook_to_bytes(wb)
 
 
@@ -194,43 +240,135 @@ def _read_table_sheets(file_bytes: bytes, filename: str) -> List[pd.DataFrame]:
 
 def parse_publikasi_template(file_bytes: bytes, filename: str) -> List[Dict[str, Any]]:
     """
-    Membaca berkas isian daftar dosen. Mengembalikan baris berisi:
-    No, Nama Dosen, Input, ID Scholar, Status ("Valid", "Duplikat", "Format Tidak Dikenali").
+    Membaca berkas isian daftar dosen (.xlsx/.xls/.csv).
+    Mendukung baris yang sudah memiliki ID Scholar maupun baris yang hanya berisi Nama Dosen
+    (termasuk nama bergelar seperti 'Novie Astuti Setianingsih, M.AKT').
+    Status baris: 'Valid', 'Perlu Cari ID', 'Duplikat', atau 'Format Tidak Dikenali'.
     """
     rows: List[Dict[str, Any]] = []
     seen_ids = set()
+    seen_clean_names = set()
 
     for df in _read_table_sheets(file_bytes, filename):
         if df.empty:
             continue
         id_col = _find_column(df.columns, PUBLIKASI_ID_ALIASES)
         name_col = _find_column(df.columns, PUBLIKASI_NAME_ALIASES, exclude=[id_col])
-        if id_col is None:
+        aff_col = _find_column(df.columns, PUBLIKASI_AFF_ALIASES, exclude=[id_col, name_col])
+
+        # Fallback: berkas 1 kolom tanpa header baku (misal daftar nama dosen langsung dari Excel)
+        if id_col is None and name_col is None and len(df.columns) == 1:
+            only_col = df.columns[0]
+            first_header = _clean_cell(only_col)
+            # Sertakan header baris pertama jika ternyata bukan label judul kolom melainkan nama dosen
+            extra_rows = []
+            if first_header and not first_header.lower().startswith("unnamed"):
+                extra_rows.append(first_header)
+            extra_rows.extend(_clean_cell(v) for v in df[only_col].tolist())
+            for raw_val in extra_rows:
+                if not raw_val:
+                    continue
+                aid = extract_author_id(raw_val)
+                is_id = "user=" in raw_val or bool(_RE_SCHOLAR_ID.match(aid))
+                if is_id:
+                    status = "Duplikat" if aid in seen_ids else "Valid"
+                    if status == "Valid":
+                        seen_ids.add(aid)
+                    rows.append({
+                        "No": len(rows) + 1,
+                        "Nama Dosen": "-",
+                        "Nama Bersih": "-",
+                        "Afiliasi": "-",
+                        "ID Scholar": aid,
+                        "Status": status,
+                    })
+                else:
+                    clean_name = clean_author_name_for_search(raw_val)
+                    key = clean_name.lower()
+                    status = "Duplikat" if (key and key in seen_clean_names) else ("Perlu Cari ID" if clean_name else "Format Tidak Dikenali")
+                    if status == "Perlu Cari ID":
+                        seen_clean_names.add(key)
+                    rows.append({
+                        "No": len(rows) + 1,
+                        "Nama Dosen": raw_val,
+                        "Nama Bersih": clean_name or "-",
+                        "Afiliasi": "-",
+                        "ID Scholar": "-",
+                        "Status": status,
+                    })
+            continue
+
+        if id_col is None and name_col is None:
             continue
 
         for _, rec in df.iterrows():
-            raw = _clean_cell(rec.get(id_col))
-            if not raw:
+            raw_id = _clean_cell(rec.get(id_col)) if id_col is not None else ""
+            raw_name = _clean_cell(rec.get(name_col)) if name_col is not None else ""
+            raw_aff = _clean_cell(rec.get(aff_col)) if aff_col is not None else ""
+
+            if not raw_id and not raw_name:
                 continue
-            name = _clean_cell(rec.get(name_col)) if name_col is not None else ""
-            aid = extract_author_id(raw)
-            looks_valid = "user=" in raw or bool(_RE_SCHOLAR_ID.match(aid))
 
-            if not looks_valid:
-                status = "Format Tidak Dikenali"
-            elif aid in seen_ids:
-                status = "Duplikat"
+            clean_name = clean_author_name_for_search(raw_name) if raw_name else ""
+
+            if raw_id:
+                aid = extract_author_id(raw_id)
+                looks_valid = "user=" in raw_id or bool(_RE_SCHOLAR_ID.match(aid))
+                if not looks_valid:
+                    # Jika user menaruh nama dosen di kolom ID, arahkan ke pencarian nama
+                    if not raw_name and " " in raw_id:
+                        raw_name = raw_id
+                        clean_name = clean_author_name_for_search(raw_id)
+                        key = clean_name.lower()
+                        status = "Duplikat" if (key and key in seen_clean_names) else ("Perlu Cari ID" if clean_name else "Format Tidak Dikenali")
+                        if status == "Perlu Cari ID":
+                            seen_clean_names.add(key)
+                        rows.append({
+                            "No": len(rows) + 1,
+                            "Nama Dosen": raw_name,
+                            "Nama Bersih": clean_name or "-",
+                            "Afiliasi": raw_aff or "-",
+                            "ID Scholar": "-",
+                            "Status": status,
+                        })
+                        continue
+                    status = "Format Tidak Dikenali"
+                    aid_out = "-"
+                elif aid in seen_ids:
+                    status = "Duplikat"
+                    aid_out = aid
+                else:
+                    status = "Valid"
+                    seen_ids.add(aid)
+                    aid_out = aid
+
+                rows.append({
+                    "No": len(rows) + 1,
+                    "Nama Dosen": raw_name or "-",
+                    "Nama Bersih": clean_name or "-",
+                    "Afiliasi": raw_aff or "-",
+                    "ID Scholar": aid_out,
+                    "Status": status,
+                })
             else:
-                status = "Valid"
-                seen_ids.add(aid)
+                key = clean_name.lower()
+                if not clean_name:
+                    status = "Format Tidak Dikenali"
+                elif key in seen_clean_names:
+                    status = "Duplikat"
+                else:
+                    status = "Perlu Cari ID"
+                    seen_clean_names.add(key)
 
-            rows.append({
-                "No": len(rows) + 1,
-                "Nama Dosen": name or "-",
-                "Input": raw,
-                "ID Scholar": aid if looks_valid else "-",
-                "Status": status,
-            })
+                rows.append({
+                    "No": len(rows) + 1,
+                    "Nama Dosen": raw_name,
+                    "Nama Bersih": clean_name or "-",
+                    "Afiliasi": raw_aff or "-",
+                    "ID Scholar": "-",
+                    "Status": status,
+                })
+
     return rows
 
 
