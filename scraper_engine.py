@@ -1506,6 +1506,7 @@ class GoogleScholarScraper:
         on_data_updated=None,
         on_author_found=None,
         stop_check=None,
+        pause_check=None,
         shared_driver: Optional[webdriver.Chrome] = None,
     ):
         self.author_id = extract_author_id(author_id)
@@ -1535,6 +1536,7 @@ class GoogleScholarScraper:
         self.on_data_updated = on_data_updated or (lambda recs: None)
         self.on_author_found = on_author_found or (lambda full, first, path: None)
         self.stop_check = stop_check or (lambda: False)
+        self.pause_check = pause_check or (lambda: False)
 
         self.output_dir = OUTPUT_DIR
         os.makedirs(self.output_dir, exist_ok=True)
@@ -1555,6 +1557,27 @@ class GoogleScholarScraper:
 
     def is_stopped(self) -> bool:
         return bool(self.stop_check and self.stop_check())
+
+    def is_paused(self) -> bool:
+        return bool(self.pause_check and self.pause_check())
+
+    def _wait_if_paused(self) -> bool:
+        """Menahan eksekusi sementara jika pengguna menekan Jeda (Pause), mengembalikan False jika dihentikan."""
+        if not self.is_paused():
+            return not self.is_stopped()
+        if self._dirty_records and self.records:
+            self.save_data(force_disk=True)
+        self.log("Proses dijeda (Pause). Progres sementara telah disimpan.")
+        self.on_status("Dijeda (Pause) — klik Lanjutkan untuk meneruskan...")
+        while self.is_paused():
+            if self.is_stopped():
+                return False
+            time.sleep(0.2)
+        if self.is_stopped():
+            return False
+        self.log("Proses dilanjutkan kembali...")
+        self.on_status("Melanjutkan proses scraping...")
+        return True
 
     def _interruptible_sleep(self, duration: float) -> bool:
         """Tidur dengan pengecekan status stop berkala setiap 0.1 detik agar responsif."""
@@ -1892,6 +1915,10 @@ class GoogleScholarScraper:
 
             unsaved_count = 0
             for idx, item in enumerate(pub_items, 1):
+                if not self._wait_if_paused():
+                    self.log(f"Pengguna menghentikan proses pada artikel #{idx}.")
+                    self.on_status("Proses dihentikan.")
+                    break
                 if self.is_stopped():
                     self.log(f"Pengguna menghentikan proses pada artikel #{idx}.")
                     self.on_status("Proses dihentikan.")
@@ -2149,6 +2176,7 @@ class ScrapingJob:
         self.xlsx_file = os.path.join(self.output_dir, self.filename)
 
         self.is_running = False
+        self.is_paused = False
         self.stop_requested = False
         self.is_captcha = False
         self.status = "Siap dimulai..."
@@ -2199,6 +2227,7 @@ class ScrapingJob:
 
     def _worker(self) -> None:
         self.is_running = True
+        self.is_paused = False
         self.stop_requested = False
         self.batch_results = []
         self.records = []
@@ -2222,6 +2251,8 @@ class ScrapingJob:
                 )
 
             for a_idx, aid in enumerate(self.author_ids, 1):
+                while self.is_paused and not self.stop_requested:
+                    time.sleep(0.2)
                 if self.stop_requested:
                     break
 
@@ -2256,6 +2287,7 @@ class ScrapingJob:
                         idx, full, first, path
                     ),
                     stop_check=lambda: self.stop_requested,
+                    pause_check=lambda: self.is_paused,
                     shared_driver=shared_driver,
                 )
                 self.active_scraper = scraper
@@ -2306,6 +2338,7 @@ class ScrapingJob:
                 except Exception:
                     pass
             self.is_running = False
+            self.is_paused = False
             self.is_captcha = False
             self.active_scraper = None
             if self.stop_requested:
@@ -2324,8 +2357,19 @@ class ScrapingJob:
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
 
+    def pause(self) -> None:
+        if self.is_running and not self.is_paused:
+            self.is_paused = True
+            self.add_log("Permintaan jeda (Pause) diterima...")
+
+    def resume(self) -> None:
+        if self.is_running and self.is_paused:
+            self.is_paused = False
+            self.add_log("Permintaan lanjutkan (Resume) diterima...")
+
     def stop(self, wait: bool = False, timeout: float = 2.0) -> None:
         self.stop_requested = True
+        self.is_paused = False
         self.add_log("Permintaan stop diterima. Menyimpan data Excel dan menutup browser...")
         if wait and self.thread and self.thread.is_alive():
             self.thread.join(timeout=timeout)
@@ -2423,6 +2467,7 @@ class AuthorSearchJob:
         self.delay_sec = max(0.6, float(delay_sec))
 
         self.is_running = False
+        self.is_paused = False
         self.stop_requested = False
         self.is_captcha = False
         self.current_idx = 0
@@ -2511,6 +2556,7 @@ class AuthorSearchJob:
 
     def _worker(self) -> None:
         self.is_running = True
+        self.is_paused = False
         self.stop_requested = False
         self.is_captcha = False
         self.candidates = []
@@ -2609,6 +2655,7 @@ class AuthorSearchJob:
         finally:
             self._close_driver()
             self.is_running = False
+            self.is_paused = False
             self.is_captcha = False
             matched_rows = len({c["No Baris"] for c in self.candidates})
             if self.stop_requested:

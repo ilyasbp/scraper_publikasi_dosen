@@ -923,11 +923,23 @@ def render_scraper_tab() -> None:
                         new_job.start()
                         st.rerun()
         else:
-            if st.button("Berhenti", type="secondary", use_container_width=True):
-                if job:
-                    job.stop(wait=False)
-                    st.session_state.job_was_running = False
-                    st.rerun()
+            is_paused = bool(job and getattr(job, "is_paused", False))
+            c_pause, c_stop = st.columns(2)
+            with c_pause:
+                if is_paused:
+                    if st.button("Lanjutkan", type="primary", use_container_width=True, key="btn_resume_scrape"):
+                        job.resume()  # type: ignore[union-attr]
+                        st.rerun()
+                else:
+                    if st.button("Jeda (Pause)", type="secondary", use_container_width=True, key="btn_pause_scrape"):
+                        job.pause()  # type: ignore[union-attr]
+                        st.rerun()
+            with c_stop:
+                if st.button("Berhenti", type="secondary", use_container_width=True, key="btn_stop_scrape"):
+                    if job:
+                        job.stop(wait=False)
+                        st.session_state.job_was_running = False
+                        st.rerun()
 
     st.markdown("<div style='height: 0.5rem;'></div>", unsafe_allow_html=True)
 
@@ -955,7 +967,9 @@ def render_scraper_tab() -> None:
         col_m1, col_m2, col_m3, col_m4 = st.columns(4)
         with col_m1:
             status_text = (
-                "Berhenti" if current_job.stop_requested else ("Berjalan" if current_job.is_running else "Selesai")
+                "Berhenti"
+                if current_job.stop_requested
+                else ("Dijeda" if getattr(current_job, "is_paused", False) else ("Berjalan" if current_job.is_running else "Selesai"))
             )
             st.metric("Status", status_text)
         with col_m2:
@@ -1648,11 +1662,23 @@ def render_downloader_tab() -> None:
                 new_dl_job.start()
                 st.rerun()
         else:
-            if st.button("Hentikan Pengunduhan", type="secondary", use_container_width=True):
-                if dl_job:
-                    dl_job.stop()
-                    st.session_state.dl_was_running = False
-                    st.rerun()
+            dl_paused = bool(dl_job and getattr(dl_job, "is_paused", False))
+            c_dpause, c_dstop = st.columns(2)
+            with c_dpause:
+                if dl_paused:
+                    if st.button("Lanjutkan", type="primary", use_container_width=True, key="btn_resume_dl"):
+                        dl_job.resume()  # type: ignore[union-attr]
+                        st.rerun()
+                else:
+                    if st.button("Jeda (Pause)", type="secondary", use_container_width=True, key="btn_pause_dl"):
+                        dl_job.pause()  # type: ignore[union-attr]
+                        st.rerun()
+            with c_dstop:
+                if st.button("Hentikan Pengunduhan", type="secondary", use_container_width=True, key="btn_stop_dl"):
+                    if dl_job:
+                        dl_job.stop()
+                        st.session_state.dl_was_running = False
+                        st.rerun()
 
     st.markdown("<div style='height: 0.5rem;'></div>", unsafe_allow_html=True)
 
@@ -1676,7 +1702,11 @@ def render_downloader_tab() -> None:
 
         c1, c2, c3, c4 = st.columns(4)
         with c1:
-            st_text = "Berhenti" if current_job.stop_requested else ("Berjalan" if current_job.is_running else "Selesai")
+            st_text = (
+                "Berhenti"
+                if current_job.stop_requested
+                else ("Dijeda" if getattr(current_job, "is_paused", False) else ("Berjalan" if current_job.is_running else "Selesai"))
+            )
             st.metric("Status", st_text)
         with c2:
             st.metric("Progres", f"{current_job.current_idx} / {current_job.total_items}")

@@ -353,6 +353,7 @@ class ArticleDownloaderJob:
         self.delay_sec = max(0.5, float(delay_sec))
 
         self.is_running = False
+        self.is_paused = False
         self.stop_requested = False
         self.is_captcha = False
         self.driver: Optional[webdriver.Chrome] = None
@@ -373,6 +374,21 @@ class ArticleDownloaderJob:
         self.logs.append(f"[{ts}] {msg}")
         if len(self.logs) > 200:
             self.logs = self.logs[-200:]
+
+    def _wait_if_paused(self) -> bool:
+        if not self.is_paused:
+            return not self.stop_requested
+        self.add_log("Pengunduhan dijeda (Pause). Klik Lanjutkan untuk meneruskan.")
+        self.status = "Dijeda (Pause) — klik Lanjutkan untuk meneruskan..."
+        while self.is_paused:
+            if self.stop_requested:
+                return False
+            time.sleep(0.2)
+        if self.stop_requested:
+            return False
+        self.add_log("Melanjutkan pengunduhan artikel...")
+        self.status = "Melanjutkan pengunduhan..."
+        return True
 
     def _interruptible_sleep(self, duration: float) -> bool:
         end_time = time.monotonic() + duration
@@ -556,6 +572,9 @@ class ArticleDownloaderJob:
             used_paths: set = set()
             with ThreadPoolExecutor(max_workers=2) as meta_pool:
                 for idx, raw_doi in enumerate(self.doi_list, 1):
+                    if not self._wait_if_paused():
+                        self.add_log("Pengunduhan dihentikan oleh pengguna.")
+                        break
                     if self.stop_requested:
                         self.add_log("Pengunduhan dihentikan oleh pengguna.")
                         break
@@ -656,6 +675,7 @@ class ArticleDownloaderJob:
         finally:
             self._close_driver()
             self.is_running = False
+            self.is_paused = False
             self.is_captcha = False
             succ_count = sum(1 for r in self.results if r["Status"] == "Berhasil")
             if self.stop_requested:
@@ -673,8 +693,19 @@ class ArticleDownloaderJob:
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
 
+    def pause(self) -> None:
+        if self.is_running and not self.is_paused:
+            self.is_paused = True
+            self.add_log("Permintaan jeda (Pause) pengunduhan diterima...")
+
+    def resume(self) -> None:
+        if self.is_running and self.is_paused:
+            self.is_paused = False
+            self.add_log("Permintaan lanjutkan (Resume) pengunduhan diterima...")
+
     def stop(self) -> None:
         self.stop_requested = True
+        self.is_paused = False
         self.is_captcha = False
         self.add_log("Permintaan stop pengunduhan diterima...")
         self._close_driver()
